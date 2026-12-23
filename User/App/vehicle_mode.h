@@ -32,6 +32,7 @@ enum
 /* 2026-12-08 右下时左上原地展开、左中原地折叠，到位后两档均可自瞄。 */
 /* 2026-12-09 左上右中改为跟随展开；VT13 按住左键的 N 档随之变为跟随展开。 */
 /* 2026-12-10 拨杆原始值（上 1、中 3、下 2）先转表格下标，再查表。 */
+/* 2026-12-23 左上右中改为自瞄云台跟随展开。 */
 static inline uint8_t vehicle_switch_index(uint8_t value)
 {
     return value == VEHICLE_SWITCH_UP ? 0U : (value == VEHICLE_SWITCH_MID ? 1U : 2U);
@@ -42,7 +43,7 @@ static inline VehicleModeSelection vehicle_mode_select(uint8_t left, uint8_t rig
     static const VehicleModeSelection modes[3][3] = {
         { /* 左上 */
             { VEHICLE_SPIN_EXTENDED, false },
-            { VEHICLE_FOLLOW_EXTENDED, false },
+            { VEHICLE_FOLLOW_EXTENDED, true },
             { VEHICLE_STATIONARY_EXTENDED, true },
         },
         { /* 左中 */

@@ -133,10 +133,10 @@ extern const PID_Parameter_Typedef shoot_feeder_pid_defaults;
 /* 自动开火只接受 100 ms 内的回包，避免按陈旧目标连续拨弹。 */
 #define VISION_FIRE_TIMEOUT_MS 100U
 
-/* 2026-12-19 按主机规格：原始陀螺坐标抬头约 -32° ~ 低头约 +28°，各内缩 2° 留余量。
- * 主机 Pitch 字段 +UP 为正（本板内部 pitch = -host_pitch），因此主机侧限位为 -26° ~ +30°。 */
-#define VISION_PITCH_HARD_MIN_RAD (-0.4538f) /* -26°，最低允许低头角（对应本板 +26°）。 */
-#define VISION_PITCH_HARD_MAX_RAD 0.5236f    /* +30°，最高允许抬头角（对应本板 -30°）。 */
+/* 2026-12-20 按主机最新规格：主机 Pitch 字段 +UP 为正（本板内部 pitch = -host_pitch），
+ * 主机侧限位收紧为 -24° ~ +28°。 */
+#define VISION_PITCH_HARD_MIN_RAD (-0.418879f) /* -24°，最低允许低头角（对应本板 +24°）。 */
+#define VISION_PITCH_HARD_MAX_RAD 0.488692f    /* +28°，最高允许抬头角（对应本板 -28°）。 */
 
 /* 2026-12-18 速度前馈总开关：v1 目标角差分低通；v2 改用主机解析速度前馈。 */
 #define VISION_VELOCITY_FF_ENABLE 1U

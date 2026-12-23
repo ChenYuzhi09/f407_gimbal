@@ -172,7 +172,7 @@ int main(void)
     vision_target_snapshot(&target);
     assert(target.frame_count == 11U);
     assert(target.yaw_rate_rad_s == 0.0f && target.pitch_rate_rad_s == 0.0f);
-    /* 2026-12-19 Pitch 硬限位按主机规格：主机 +30° / -26°，转回本板 -30° / +26°。 */
+    /* 2026-12-20 Pitch 硬限位按主机规格：主机 +28° / -24°，转回本板 -28° / +24°。 */
     make_frame(frame, 0U, 0U, 0.0f, 0.0f);
     vision_frame_receive(frame, sizeof(frame));
     now = 500U;
@@ -181,7 +181,7 @@ int main(void)
     vision_target_snapshot(&target);
     assert(target.frame_count == 13U);
     assert(target.pitch_rad == -VISION_PITCH_HARD_MAX_RAD);
-    assert(fabsf(target.pitch_rad + 30.0f * DegreesToRadians) < 0.0002f);
+    assert(fabsf(target.pitch_rad + 28.0f * DegreesToRadians) < 0.0002f);
     assert(target.yaw_rate_rad_s == 0.0f && target.pitch_rate_rad_s == 0.0f);
     make_frame(frame, 0U, 0U, 0.0f, 0.0f);
     vision_frame_receive(frame, sizeof(frame));
@@ -191,7 +191,7 @@ int main(void)
     vision_target_snapshot(&target);
     assert(target.frame_count == 15U);
     assert(target.pitch_rad == -VISION_PITCH_HARD_MIN_RAD);
-    assert(fabsf(target.pitch_rad - 26.0f * DegreesToRadians) < 0.0002f);
+    assert(fabsf(target.pitch_rad - 24.0f * DegreesToRadians) < 0.0002f);
     assert(target.yaw_rate_rad_s == 0.0f && target.pitch_rate_rad_s == 0.0f);
 
     vision_send_attitude();
@@ -294,7 +294,8 @@ int main(void)
     assert(fabsf(target.yaw_rad - (0.1f + VISION_HOST_TO_IMU_YAW_OFFSET_RAD)) < 0.0001f);
     assert(fabsf(target.pitch_rad - 0.05f) < 0.0001f);
     assert(fabsf(target.yaw_rate_rad_s - 1.5f) < 0.0001f);
-    assert(fabsf(target.pitch_rate_rad_s - 1.0f) < 0.0001f);
+    /* 2026-12-20 主机 Pitch 前馈在主机坐标系，进入本板坐标系需与目标角同乘 SIGN。 */
+    assert(fabsf(target.pitch_rate_rad_s - (-1.0f)) < 0.0001f);
     assert(vision_host_ff_active);
 
     /* v2 上行 90 字节：CRC、扩展字段和状态位布局。 */
@@ -323,7 +324,7 @@ int main(void)
     make_v2_frame(v2frame, &v2, false);
     vision_frame_receive(v2frame, sizeof(v2frame));
     vision_target_snapshot(&target);
-    assert(fabsf(target.yaw_rate_rad_s - 3.0f) < 0.0001f && fabsf(target.pitch_rate_rad_s - 2.0f) < 0.0001f);
+    assert(fabsf(target.yaw_rate_rad_s - 3.0f) < 0.0001f && fabsf(target.pitch_rate_rad_s - (-2.0f)) < 0.0001f);
     assert(vision_host_ff_active);
     for (now = 1011U; now < 1030U; ++now)
     {
@@ -335,13 +336,13 @@ int main(void)
     vision_target_snapshot(&target);
     assert(!vision_host_ff_active);
     assert(fabsf(target.yaw_rate_rad_s - 2.7f) < 0.001f);
-    assert(fabsf(target.pitch_rate_rad_s - 1.8f) < 0.001f);
+    assert(fabsf(target.pitch_rate_rad_s - (-1.8f)) < 0.001f);
     for (now = 1031U; now <= 1038U; ++now)
     {
         vision_target_snapshot(&target);
     }
     assert(fabsf(target.yaw_rate_rad_s - 0.3f) < 0.001f);
-    assert(fabsf(target.pitch_rate_rad_s - 0.2f) < 0.001f);
+    assert(fabsf(target.pitch_rate_rad_s - (-0.2f)) < 0.001f);
     now = 1039U;
     vision_target_snapshot(&target);
     assert(fabsf(target.yaw_rate_rad_s) < 0.001f && fabsf(target.pitch_rate_rad_s) < 0.001f);

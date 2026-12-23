@@ -249,7 +249,8 @@ static void test_vt13_remote_input(void)
             remote = control_vt13_input_update(&control.remote, &input);
             const VehicleModeSelection selected = vehicle_mode_select(remote.rc.s[0], remote.rc.s[1]);
             assert(selected.vehicle_mode == expected[mode][left]);
-            assert(!selected.vision_requested);
+            /* 2026-12-23 VT13 按住左键的 N 档映射左上右中，随表格改为自瞄。 */
+            assert(selected.vision_requested == (mode == 1U && left == 1U));
             assert(remote.received_frame && !remote.rc_lost && remote.frame_sequence == 7U);
             assert(remote.rc.ch[0] == 10 && remote.rc.ch[1] == 20);
             assert(remote.rc.ch[2] == 40 && remote.rc.ch[3] == 30 && remote.rc.ch[4] == 0);
@@ -1496,7 +1497,9 @@ int main(int argc, char **argv)
             test_gimbal_mode_update(&control.gimbal, control.mode.vehicle);
             assert(control.gimbal.yaw.status.active == (control.mode.vehicle != VEHICLE_OFF));
             assert(control.mode.vehicle == expected[left - 1][right - 1]);
-            const bool vision_requested = control.mode.vehicle != VEHICLE_OFF && right == VEHICLE_SWITCH_DOWN;
+            const bool vision_requested = control.mode.vehicle != VEHICLE_OFF &&
+                (right == VEHICLE_SWITCH_DOWN ||
+                 (left == VEHICLE_SWITCH_UP && right == VEHICLE_SWITCH_MID)); /* 2026-12-23 左上右中改为自瞄跟随。 */
             assert(vision_control.status.requested == vision_requested);
             if (control.mode.vehicle == VEHICLE_OFF)
             {

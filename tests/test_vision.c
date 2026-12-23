@@ -226,13 +226,19 @@ int main(void)
     assert(vision_float_decode(&tx_frame[45]) == 0.4f && vision_float_decode(&tx_frame[49]) == 0.5f &&
            vision_float_decode(&tx_frame[53]) == 9.8f);
     assert(vision_float_decode(&tx_frame[57]) == 0.12f && vision_float_decode(&tx_frame[61]) == 0.34f);
-    assert(vision_float_decode(&tx_frame[65]) == 23.5f && vision_float_decode(&tx_frame[69]) == 100.0f);
+    assert(vision_float_decode(&tx_frame[65]) == 24.0f && vision_float_decode(&tx_frame[69]) == 100.0f);
 
-    /* 2026-12-18 自瞄请求开启后 flags 增加 AIM_ENABLED 位，帧号继续递增。 */
+    /* 2026-12-23 只拨到自瞄档但尚未真正接管时 aim_enabled 仍为 0。 */
     vision_control.status.requested = true;
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
     assert(tx_count == 2U && seq == 1U);
+    assert(tx_frame[4] == 0x06U);
+    /* 只有真正执行上位机自瞄目标（target_valid）才置位 AIM_ENABLED。 */
+    vision_control.status.target_valid = true;
+    vision_send_attitude();
+    memcpy(&seq, &tx_frame[1], sizeof(seq));
+    assert(tx_count == 3U && seq == 2U);
     assert(tx_frame[4] == (VISION_FLAG_AIM_ENABLED | VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID));
     assert(tx_frame[4] == 0x07U);
 
@@ -240,14 +246,14 @@ int main(void)
     tx_result = USBD_BUSY;
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
-    assert(tx_count == 3U && seq == 2U);
+    assert(tx_count == 4U && seq == 3U);
     tx_result = USBD_OK;
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
-    assert(tx_count == 4U && seq == 2U);
+    assert(tx_count == 5U && seq == 3U);
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
-    assert(tx_count == 5U && seq == 3U);
+    assert(tx_count == 6U && seq == 4U);
     assert(tx_len == VISION_TX_FRAME_SIZE);
 
     /* 2026-12-18 协议 v2：CRC 自检向量、字段布局及 v1/v2 自动切换。 */
@@ -425,9 +431,61 @@ int main(void)
     assert(fabsf(target.yaw_rad - (0.4f + VISION_HOST_TO_IMU_YAW_OFFSET_RAD)) < 0.0001f);
     assert(fabsf(target.pitch_rad - 0.03f) < 0.0001f);
 
+    /* 2026-12-23 自瞄真正接管时（target_valid 0→1）内部目标从当前 IMU 姿态重新起步，不再追旧目标。 */
+    vision_control.status.target_valid = true;
+    ins_info.control.angle_rad.yaw = 0.8f;
+    ins_info.control.angle_rad.pitch = 0.02f;
+    vision_target_resync();
+    vision_target_snapshot(&target);
+    assert(fabsf(target.yaw_rad - 0.8f) < 0.0001f && fabsf(target.pitch_rad - 0.02f) < 0.0001f);
+    assert(target.yaw_rate_rad_s == 0.0f && target.pitch_rate_rad_s == 0.0f);
+    assert(!vision_host_ff_active);
+    /* 重同步后的下一帧仍受单帧 ≤20° 跳变限制，主机前馈重新生效。 */
+    v2.seq = 7U;
+    v2.flags = VISION_HOST_FLAG_FF_VALID;
+    v2.yaw_cmd_rad = 0.8f - VISION_HOST_TO_IMU_YAW_OFFSET_RAD + 0.5f;
+    v2.pitch_cmd_rad = -(0.02f + 0.5f);
+    v2.yaw_rate_ff_rads = 1.0f;
+    v2.pitch_rate_ff_rads = 0.5f;
+    now = 1500U;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    assert(fabsf(target.yaw_rad - (0.8f + VISION_TARGET_MAX_STEP_RAD)) < 0.001f);
+    assert(fabsf(target.pitch_rad - (0.02f + VISION_TARGET_MAX_STEP_RAD)) < 0.001f);
+    assert(fabsf(target.yaw_rate_rad_s - 1.0f) < 0.0001f);
+    assert(fabsf(target.pitch_rate_rad_s + 0.5f) < 0.0001f);
+    assert(vision_host_ff_active);
+
+    /* 2026-12-23 control_active=0 释放时主机前馈不阶跃清零，而是按 10 ms 线性衰减到 0。 */
+    for (now = 1501U; now <= 1509U; ++now)
+    {
+        vision_target_snapshot(&target);
+    }
+    assert(fabsf(target.yaw_rate_rad_s - 1.0f) < 0.0001f && vision_host_ff_active);
+    now = 1510U;
+    v2.seq = 8U;
+    v2.control_active = 0U;
+    v2.fire = 0U;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    assert(target.mode == VISION_COMMAND_RELEASE);
+    assert(!vision_host_ff_active);
+    assert(vision_control.status.ff_decay_active);
+    assert(fabsf(target.yaw_rate_rad_s - 0.7f) < 0.001f);
+    assert(fabsf(target.pitch_rate_rad_s + 0.3f) < 0.001f);
+    vision_target_snapshot(&target);
+    assert(fabsf(target.yaw_rate_rad_s - 0.4f) < 0.001f);
+    vision_target_snapshot(&target);
+    assert(fabsf(target.yaw_rate_rad_s - 0.1f) < 0.001f);
+    vision_target_snapshot(&target);
+    assert(target.yaw_rate_rad_s == 0.0f && target.pitch_rate_rad_s == 0.0f);
+    assert(!vision_control.status.ff_decay_active);
+
     /* 2026-12-19 v2 长时间无有效帧后允许切回 v1，保持回滚兼容。 */
     const uint32_t frames_before_v1_fallback = target.frame_count;
-    now = 1600U;
+    now = 1700U;
     make_frame(frame, 1U, 0U, 0.3f, -0.02f);
     vision_frame_receive(frame, sizeof(frame));
     vision_target_snapshot(&target);

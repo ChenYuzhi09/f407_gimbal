@@ -416,7 +416,9 @@ static void gimbal_pitch_apply_input(GimbalInfo *gimbal, ControlMode mode, const
     }
     gimbal->pitch.target.angle_deg = clamp_float(gimbal->pitch.target.angle_deg, pitch_min, pitch_max);
 
-    if (vision_control.status.target_valid)
+    /* 2026-12-23 v2 主机前馈失效/释放后，快照仍在 ≤30 ms 内线性衰减；残余值继续送入速度环。 */
+    if ((gimbal->pitch.status.mode == GIMBAL_PITCH_VISION) && mode != CONTROL_OFF &&
+        (vision_control.status.target_valid || vision_control.status.ff_decay_active))
     {
         const float rate = vision_control.sample.pitch_rate_rad_s;
         const float accel = vision_control.sample.pitch_accel_rad_s2;
@@ -580,7 +582,8 @@ static void gimbal_pitch_output_update(GimbalInfo *gimbal, float head_down_rad)
     axis->target.error_deg = axis->target.angle_deg - axis->measure.angle_deg;
     PID_Calculate(&loops->angle, axis->target.angle_deg, axis->measure.angle_deg);
     const float limit_rad_s = loops->angle.param.limit_output;
-    const float reference_rate_rad_s = vision_reference ? axis->target.reference_rate_rad_s : 0.0f;
+    const float reference_rate_rad_s = (vision && (vision_reference || vision_control.status.ff_decay_active)) ?
+        axis->target.reference_rate_rad_s : 0.0f;
     axis->target.rate_rad_s = clamp_float(loops->angle.Output + reference_rate_rad_s, -limit_rad_s, limit_rad_s);
     PID_Calculate(&loops->rate, axis->target.rate_rad_s, axis->measure.rate_rad_s);
     /* 以水平为零，用实测角度补偿重力。负力矩为抬头方向。 */
@@ -667,6 +670,13 @@ void gimbal_target_update(GimbalInfo *gimbal, ControlMode mode, const Remote_Inf
     vision_control.status.online = vision_control.sample.received && since_frame_ms < VISION_TARGET_TIMEOUT_MS;
     vision_control.status.target_valid = mode != CONTROL_OFF && gimbal->pitch.status.mode == GIMBAL_PITCH_VISION &&
         vision_control.status.online && vision_control.sample.mode != VISION_COMMAND_RELEASE;
+    /* 2026-12-23 自瞄真正接管的上升沿才重同步；手动期间主机持续下发目标不再影响切入那一刻。 */
+    const bool aim_rising = vision_control.status.target_valid && !vision_control.status.aim_active;
+    vision_control.status.aim_active = vision_control.status.target_valid;
+    if (aim_rising)
+    {
+        vision_target_resync();
+    }
     const bool pitch_relocking = gimbal->pitch.status.relock_pending;
     gimbal_pitch_target_update(gimbal, mode, remote, feedback);
     gimbal_yaw_target_update(gimbal, mode, remote);

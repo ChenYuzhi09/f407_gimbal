@@ -165,6 +165,9 @@ void control_get_output(ControlOutput *output)
     const uint8_t reference_sequence = (uint8_t) (vision_control.sample.frame_count % 15U + 1U);
     const bool reference_valid = vision_control.status.target_valid && !gimbal->yaw.relock.hold;
     const bool manual_reference = gimbal->yaw.status.manual_reference && !gimbal->yaw.relock.hold;
+    /* 2026-12-23 释放控制后 v2 主机前馈仍按快照线性衰减 ≤30 ms，经手动分支的 0x313 参考继续送出。 */
+    const bool decay_reference = !reference_valid && !gimbal->yaw.relock.hold &&
+        gimbal->pitch.status.mode == GIMBAL_PITCH_VISION && vision_control.status.ff_decay_active;
     *output = (ControlOutput) {
         .pitch = {
             .torque_nm = gimbal->pitch.output.torque_nm,
@@ -173,12 +176,14 @@ void control_get_output(ControlOutput *output)
         },
         .yaw = {
             .target_deg = gimbal->yaw.target.angle_deg,
-            .rate_rad_s = manual_reference ? gimbal->yaw.target.manual_rate_deg_s * DegreesToRadians :
-                          (reference_valid ? vision_control.sample.yaw_rate_rad_s : 0.0f),
-            .accel_rad_s2 = manual_reference ? gimbal->yaw.target.manual_accel_rad_s2 :
-                            (reference_valid ? vision_control.sample.yaw_accel_rad_s2 : 0.0f),
-            .reference_tag = manual_reference ? BOARD_CAN_YAW_MANUAL_REFERENCE_TAG :
-                (reference_valid ? (uint8_t) (((reference_sequence & 3U) << 3) | ((reference_sequence & 12U) << 4)) : 0U),
+            .rate_rad_s = reference_valid ? vision_control.sample.yaw_rate_rad_s :
+                          decay_reference ? vision_control.sample.yaw_rate_rad_s :
+                          (manual_reference ? gimbal->yaw.target.manual_rate_deg_s * DegreesToRadians : 0.0f),
+            .accel_rad_s2 = reference_valid ? vision_control.sample.yaw_accel_rad_s2 :
+                            decay_reference ? vision_control.sample.yaw_accel_rad_s2 :
+                            (manual_reference ? gimbal->yaw.target.manual_accel_rad_s2 : 0.0f),
+            .reference_tag = reference_valid ? (uint8_t) (((reference_sequence & 3U) << 3) | ((reference_sequence & 12U) << 4)) :
+                (manual_reference || decay_reference ? BOARD_CAN_YAW_MANUAL_REFERENCE_TAG : 0U),
             .angle_deg = gimbal->yaw.measure.angle_deg,
             .gyro_rad_s = gimbal->yaw.measure.rate_rad_s,
             .active = control_info.mode.input != CONTROL_OFF &&

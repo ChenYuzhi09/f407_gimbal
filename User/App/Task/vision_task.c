@@ -107,8 +107,8 @@ static void vision_attitude_encode(McuToHostPayload *payload, uint16_t seq)
     memset(payload, 0, sizeof(*payload));
     payload->seq         = seq;
     payload->enemy_color = 0U;
-    /* 2026-12-18 IMU/四元数有效位常置 1，aim_enabled 跟随遥控器自瞄请求：手动 0x06，自瞄 0x07。 */
-    payload->flags = (uint8_t) (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID | (vision_control.status.requested ? VISION_FLAG_AIM_ENABLED : 0U));
+    /* 2026-12-23 aim_enabled 只跟随真正在执行上位机目标的视觉接管，手动/失能/离线一律为 0。 */
+    payload->flags = (uint8_t) (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID | (vision_control.status.target_valid ? VISION_FLAG_AIM_ENABLED : 0U));
     memcpy(payload->quat_wxyz, ins_info.imu.quaternion, sizeof(payload->quat_wxyz));
     payload->yaw_imu_rad   = ins_info.control.angle_rad.yaw;
     payload->pitch_imu_rad = ins_info.control.angle_rad.pitch;
@@ -539,6 +539,39 @@ static float vision_decay_value(float value, float step)
     return 0.0f;
 }
 
+/* 2026-12-23 自瞄真正接管的 0→1 沿：内部目标角先取当前 IMU 姿态，并撤掉携带的旧主机前馈。 */
+void vision_target_resync(void)
+{
+    if (!ins_info.valid || !isfinite(ins_info.control.angle_rad.yaw) || !isfinite(ins_info.control.angle_rad.pitch))
+    {
+        return;
+    }
+    const uint32_t key = __get_PRIMASK();
+    __disable_irq();
+    const float yaw_rad = ins_info.control.angle_rad.yaw;
+    const float pitch_rad = ins_info.control.angle_rad.pitch;
+    vision_v2_yaw_target = yaw_rad;
+    vision_v2_pitch_target = pitch_rad;
+    vision_v2_active = true;
+#if VISION_VELOCITY_FF_ENABLE
+    vision_local_ff_reset();
+#endif
+    vision_host_ff_valid = false;
+    vision_host_ff_active = false;
+    if (vision_target.received)
+    {
+        vision_target.yaw_rad = yaw_rad;
+        vision_target.pitch_rad = pitch_rad;
+        vision_target.yaw_rate_rad_s = 0.0f;
+        vision_target.pitch_rate_rad_s = 0.0f;
+        vision_control.sample.yaw_rad = yaw_rad;
+        vision_control.sample.pitch_rad = pitch_rad;
+        vision_control.sample.yaw_rate_rad_s = 0.0f;
+        vision_control.sample.pitch_rate_rad_s = 0.0f;
+    }
+    __set_PRIMASK(key);
+}
+
 /* 2026-12-07 在短临界区复制最新目标，避免控制周期读到两帧混合的数据。 */
 void vision_target_snapshot(VisionTarget *target)
 {
@@ -575,6 +608,12 @@ void vision_target_snapshot(VisionTarget *target)
             vision_target.yaw_rate_rad_s   = vision_decay_value(vision_target.yaw_rate_rad_s, yaw_step);
             vision_target.pitch_rate_rad_s = vision_decay_value(vision_target.pitch_rate_rad_s, pitch_step);
         }
+        vision_control.status.ff_decay_active = !vision_host_ff_valid &&
+            (vision_target.yaw_rate_rad_s != 0.0f || vision_target.pitch_rate_rad_s != 0.0f);
+    }
+    else
+    {
+        vision_control.status.ff_decay_active = false;
     }
     *target = vision_target;
     __set_PRIMASK(key);

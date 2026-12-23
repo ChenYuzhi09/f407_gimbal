@@ -157,6 +157,8 @@ typedef struct
         bool target_valid;   /* 当前允许采用视觉轨迹。 */
         bool run_permit;     /* 有效目标、100 ms 时限和云台互锁均通过，不要求 mode=开火。 */
         bool fire_requested; /* run_permit 有效且 mode=开火。 */
+        bool aim_active;     /* 2026-12-23 上一拍已真正执行上位机自瞄目标，用于切入沿重同步。 */
+        bool ff_decay_active; /* 2026-12-23 主机速度前馈失效后仍在 ≤30 ms 线性衰减，残余值可继续送入速度环。 */
     } status;
 } VisionControl;
 
@@ -194,6 +196,8 @@ extern Vision_Info_Typedef Vision_Info;
 void vision_frame_receive(const uint8_t *data, uint32_t length);
 /* 控制任务读取整帧快照；接口保存并恢复中断屏蔽状态，不阻塞。 */
 void vision_target_snapshot(VisionTarget *target);
+/* 2026-12-23 自瞄真正接管瞬间：内部目标角改取当前 IMU 姿态并清掉旧主机前馈。 */
+void vision_target_resync(void);
 /* Exported functions prototypes --------------------------------------------*/
 
 void vision_task(void *argument);

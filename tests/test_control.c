@@ -22,6 +22,8 @@ VisionControl vision_control;
 static VisionTarget test_vision_target;
 /* 2026-12-07 为控制测试提供同一帧视觉快照，收帧本身由 vision_protocol 测试覆盖。 */
 void vision_target_snapshot(VisionTarget *target) { *target = test_vision_target; }
+/* 2026-12-23 真实重同步在 vision_task 测试中覆盖，控制层测试不编译该源文件。 */
+void vision_target_resync(void) {}
 uint32_t HAL_GetTick(void) { return test_now_ms; }
 void LASER_TURN_ON(void) {}
 void LASER_TURN_OFF(void) {}
@@ -1299,6 +1301,27 @@ static void test_auto_aim(void)
     assert(accel_gimbal.pitch.output.accel_ff_nm == 0.0f);
     assert(fabsf(accel_gimbal.pitch.output.torque_nm + PITCH_EXTENDED_GRAVITY_COS_DEFAULT_NM) < 0.00001f);
     accel_gimbal.pitch.feedforward.inertia_kg_m2 = PITCH_INERTIA_FF_DEFAULT_KG_M2;
+
+    /* 2026-12-23 释放后主机前馈的 30 ms 衰减尾：Pitch 手动环与 Yaw 手动参考继续收到残余值。 */
+    vision_control = (VisionControl){ 0 };
+    test_vision_target = (VisionTarget){
+        .received = true, .mode = VISION_COMMAND_RELEASE, .last_update_ms = test_now_ms,
+        .frame_count = 20U, .pitch_rate_rad_s = 0.8f, .yaw_rate_rad_s = 0.4f,
+    };
+    vision_control.status.ff_decay_active = true;
+    GimbalInfo tail = { 0 };
+    gimbal_control_init(&tail);
+    tail.pitch.status.mode = GIMBAL_PITCH_VISION;
+    tail.fold.status.state = GIMBAL_DEPLOY_EXTENDED;
+    remote_ctrl.rc.ch[0] = remote_ctrl.rc.ch[1] = 0;
+    const GimbalFeedback tail_feedback = {
+        .pitch_head_down_rad = PITCH_ENCODER_HEAD_DOWN_RAD, .now_ms = test_now_ms, .pitch_motor_ready = true,
+    };
+    gimbal_target_update(&tail, CONTROL_REMOTE, &remote_ctrl, &tail_feedback);
+    assert(!vision_control.status.target_valid);
+    assert(tail.pitch.target.reference_rate_rad_s == 0.8f);
+    gimbal_output_update(&tail, &tail_feedback);
+    assert(fabsf(tail.pitch.manual.rate.Target - 0.8f) < 0.001f);
     puts("Auto aim: deployment, tracking, manual fallback, timeout and transitions passed");
 }
 
@@ -1354,6 +1377,23 @@ static void test_yaw_reference_snapshot(void)
     control_get_output(&output);
     /* 2026-12-18 视觉目标无效时下板切回手动环，不再保持视觉 PID 分支。 */
     assert(!output.yaw.vision && output.yaw.reference_tag == 0U);
+
+    /* 2026-12-23 释放后的 30 ms 衰减尾仍经手动参考 0x313 送出，正常通过 0x08 标记配对。 */
+    vision_control = (VisionControl){ 0 };
+    vision_control.status.ff_decay_active = true;
+    vision_control.sample.yaw_rate_rad_s = 0.5f;
+    vision_control.sample.yaw_accel_rad_s2 = 0.25f;
+    control_info.gimbal.pitch.status.mode = GIMBAL_PITCH_VISION;
+    control_info.gimbal.yaw.status.manual_reference = true;
+    control_info.gimbal.yaw.relock.hold = false;
+    control_info.gimbal.yaw.target.manual_rate_deg_s = 0.0f;
+    control_info.gimbal.yaw.target.manual_accel_rad_s2 = 0.0f;
+    control_get_output(&output);
+    assert(!output.yaw.vision && output.yaw.reference_tag == BOARD_CAN_YAW_MANUAL_REFERENCE_TAG);
+    assert(fabsf(output.yaw.rate_rad_s - 0.5f) < 0.001f && fabsf(output.yaw.accel_rad_s2 - 0.25f) < 0.001f);
+    vision_control.status.ff_decay_active = false;
+    control_get_output(&output);
+    assert(output.yaw.reference_tag == BOARD_CAN_YAW_MANUAL_REFERENCE_TAG && output.yaw.rate_rad_s == 0.0f);
 }
 
 /* 2026-12-13 验证手动满杆起步、回中锁角及上下板共用的目标速度。 */

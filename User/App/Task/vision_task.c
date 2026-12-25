@@ -15,6 +15,7 @@
 #include <string.h>
 #include "cmsis_os.h"
 #include "vision_task.h"
+#include "control_task.h"
 #include "ins_task.h"
 #include "motor.h"
 #include "shoot_control.h"
@@ -109,10 +110,12 @@ static void vision_attitude_encode(McuToHostPayload *payload, uint16_t seq)
     memset(payload, 0, sizeof(*payload));
     payload->seq         = seq;
     const uint8_t color = vision_enemy_color;
-    payload->enemy_color = (color == VISION_ENEMY_RED || color == VISION_ENEMY_BLUE) ? color : VISION_ENEMY_UNKNOWN;
+    payload->enemy_color = color == VISION_ENEMY_BLUE ? VISION_ENEMY_BLUE : VISION_ENEMY_RED;
+    const bool aim_enabled = control_info.mode.input != CONTROL_OFF &&
+                             control_info.gimbal.pitch.status.mode == GIMBAL_PITCH_VISION;
     /* 主机收到请求后才下发控制。目标有效性只用于本地接管，不能反过来阻塞上行请求。 */
     payload->flags = (uint8_t) (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID |
-                               (vision_control.status.requested ? VISION_FLAG_AIM_ENABLED : 0U));
+                               (aim_enabled ? VISION_FLAG_AIM_ENABLED : 0U));
     memcpy(payload->quat_wxyz, ins_info.imu.quaternion, sizeof(payload->quat_wxyz));
     payload->yaw_imu_rad   = ins_info.control.angle_rad.yaw;
     payload->pitch_imu_rad = ins_info.control.angle_rad.pitch;

@@ -6,6 +6,7 @@
 #define taskEXIT_CRITICAL() __set_PRIMASK(0U)
 #include "../User/App/Task/vision_task.c"
 
+ControlInfo control_info;
 InsInfo ins_info;
 DM_Motor_Info_Typedef DM_Yaw_Motor;
 DM_Motor_Info_Typedef DM_Pitch_Motor;
@@ -214,7 +215,7 @@ int main(void)
     memcpy(&seq, &tx_frame[1], sizeof(seq));
     assert(tx_count == 1U && seq == 0U);
     assert(tx_frame[0] == VISION_FRAME_HEADER && tx_frame[VISION_TX_FRAME_SIZE - 1U] == VISION_FRAME_FOOTER);
-    assert(tx_frame[3] == 1U); /* 己方蓝，敌方红。 */
+    assert(tx_frame[3] == 0U); /* 己方蓝，敌方红。 */
     /* 2026-12-18 手动模式仅上报 IMU/四元数有效（0x06），自瞄请求开启后附加 AIM_ENABLED 位（0x07）。 */
     assert(tx_frame[4] == (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID));
     assert(tx_frame[4] == 0x06U);
@@ -231,6 +232,9 @@ int main(void)
     /* 尚无目标时也必须先发出请求，否则主机不会下发首个目标。 */
     vision_control.status.target_valid = false;
     vision_control.status.requested = true;
+    vision_control.sample.mode = VISION_COMMAND_RELEASE;
+    control_info.mode.input = CONTROL_REMOTE;
+    control_info.gimbal.pitch.status.mode = GIMBAL_PITCH_VISION;
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
     assert(tx_count == 2U && seq == 1U);
@@ -308,14 +312,20 @@ int main(void)
     /* v2 上行 90 字节：CRC、扩展字段和状态位布局。 */
     vision_control.status.requested = false;
     vision_control.status.target_valid = true;
-    vision_enemy_color = 2U;
+    control_info.mode.input = CONTROL_OFF;
+    vision_enemy_color = 1U;
     vision_send_attitude();
-    assert(tx_frame[5] == 2U && tx_frame[6] == 0x06U);
+    assert(tx_frame[5] == 1U && tx_frame[6] == 0x06U);
+    control_info.mode.input = CONTROL_REMOTE;
+    control_info.gimbal.pitch.status.mode = GIMBAL_PITCH_MANUAL;
+    vision_control.status.requested = true;
+    vision_send_attitude();
+    assert(tx_frame[6] == 0x06U);
     vision_enemy_color = 99U;
     vision_send_attitude();
     assert(tx_frame[5] == 0U);
-    vision_enemy_color = 1U;
-    vision_control.status.requested = true;
+    vision_enemy_color = 0U;
+    control_info.gimbal.pitch.status.mode = GIMBAL_PITCH_VISION;
     vision_control.status.target_valid = false;
     shoot_control.status.friction_ready = true;
     shoot_control.status.feeder_ready = true;
@@ -323,7 +333,7 @@ int main(void)
     shoot_control.status.shots_fired_count = 3U;
     vision_send_attitude();
     assert(tx_len == VISION_V2_TX_FRAME_SIZE);
-    assert(tx_frame[5] == 1U && tx_frame[6] == 0x07U);
+    assert(tx_frame[5] == 0U && tx_frame[6] == 0x07U);
     assert(tx_frame[0] == VISION_FRAME_HEADER && tx_frame[1] == VISION_PROTOCOL_VERSION_2 &&
            tx_frame[2] == VISION_V2_TX_PAYLOAD_SIZE && tx_frame[VISION_V2_TX_FRAME_SIZE - 1U] == VISION_FRAME_FOOTER);
     const uint16_t tx_crc = vision_crc16_ccitt(&tx_frame[1], 2U + VISION_V2_TX_PAYLOAD_SIZE);

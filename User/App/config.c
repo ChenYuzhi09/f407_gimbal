@@ -35,15 +35,17 @@ const PitchPidDefaults pitch_pid_defaults = {
         .rate = { .kp = 0.4f, .ki = 0.004f, .limit_integral = 50.0f, .limit_output = 3.0f },
     },
     .vision = {
-        /* 2026-12-18 与手动分支保持一致，先回退稳定参数验证抖动消除。 */
+        /* 2026-12-25 sysid 拟合对象（J≈0.0136 kg·m²、库仑摩擦 0.14 N·m、静摩擦 0.207 N·m）整定：
+         * 降低误差微分 kd 防 100 Hz 阶梯尖峰，提高内环速度环 kp 增强阻尼以克服静摩擦死区；
+         * 积分上限放宽至 ±0.4 N·m 使积分自身可突破 0.207 N·m 静摩擦，手动分支保持不变。 */
         .angle = {
-            .kp = 0.6f,
+            .kp = 0.62f,
             .ki = 0.0f,
-            .kd = 1.0f,
+            .kd = 0.2f,
             .limit_integral = 400.0f,
             .limit_output = 40.0f,
         },
-        .rate = { .kp = 0.4f, .ki = 0.004f, .limit_integral = 50.0f, .limit_output = 3.0f },
+        .rate = { .kp = 2.0f, .ki = 0.004f, .limit_integral = 100.0f, .limit_output = 3.0f },
     },
 };
 

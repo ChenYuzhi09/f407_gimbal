@@ -280,9 +280,10 @@ extern const PID_Parameter_Typedef shoot_feeder_pid_defaults;
 
 /* 折叠及过渡时的水平重力前馈幅值（N·m）。 */
 #define PITCH_GRAVITY_FF_DEFAULT_NM 0.62f
-/* 展开时的静态补偿试调值（N·m），按两次遥控记录的停稳力矩估算。 */
-#define PITCH_EXTENDED_GRAVITY_COS_DEFAULT_NM 0.78f
-#define PITCH_EXTENDED_GRAVITY_SIN_DEFAULT_NM 0.60f
+/* 2026-12-25 按 1 kHz sysid 收发时序闭环模型拟合真实重力负载，展开重力前馈改为 cos=0.64、sin=0.20，
+ * 消除旧值（0.78/0.60）向上多托约 0.14 N·m 且在偏角侧放大至 ~0.24 N·m 的不对称偏置。 */
+#define PITCH_EXTENDED_GRAVITY_COS_DEFAULT_NM 0.64f
+#define PITCH_EXTENDED_GRAVITY_SIN_DEFAULT_NM 0.20f
 
 /* 视觉加速度前馈的等效惯量（kg·m²），尚未标定，零值关闭该项。 */
 #define PITCH_INERTIA_FF_DEFAULT_KG_M2 0.0f

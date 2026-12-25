@@ -507,6 +507,74 @@ int main(void)
     assert(target.yaw_rate_rad_s == 0.0f && target.pitch_rate_rad_s == 0.0f);
     assert(!vision_control.status.ff_decay_active);
 
+    /* 2026-12-25 速度前馈失效且目标反向时，只消除反向轴的旧速度。 */
+    v2.control_active = 1U;
+    v2.flags = VISION_HOST_FLAG_FF_VALID;
+    v2.yaw_cmd_rad = 0.8f - VISION_HOST_TO_IMU_YAW_OFFSET_RAD;
+    v2.pitch_cmd_rad = -0.02f;
+    v2.yaw_rate_ff_rads = 3.0f;
+    v2.pitch_rate_ff_rads = 2.0f;
+    now = 1520U;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    for (; now < 1530U; ++now)
+    {
+        vision_target_snapshot(&target);
+    }
+    assert(target.yaw_rate_rad_s == 3.0f && target.pitch_rate_rad_s == -2.0f);
+    v2.flags = 0U;
+    v2.yaw_cmd_rad -= 0.03f;
+    v2.pitch_cmd_rad += 0.02f;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    printf("Reversal: yaw %.2f rad/s, pitch %.2f rad/s\n", target.yaw_rate_rad_s, target.pitch_rate_rad_s);
+    fflush(stdout);
+    assert(target.yaw_rate_rad_s == 0.0f);
+    assert(fabsf(target.pitch_rate_rad_s + 1.8f) < 0.001f);
+    ++now;
+    v2.pitch_cmd_rad -= 0.03f;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    assert(target.pitch_rate_rad_s == 0.0f);
+
+    assert(!vision_control.status.ff_decay_active);
+
+    /* 跨过 +π 时保持正向衰减，反向跨回时清除旧速度。 */
+    ins_info.control.angle_rad.yaw = 3.13f;
+    vision_target_resync();
+    v2.flags = VISION_HOST_FLAG_FF_VALID;
+    v2.yaw_cmd_rad = 3.13f - VISION_HOST_TO_IMU_YAW_OFFSET_RAD;
+    v2.pitch_rate_ff_rads = 0.0f;
+    now = 1540U;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    v2.flags = 0U;
+    v2.yaw_cmd_rad += 0.03f;
+    ++now;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    assert(target.yaw_rad < -3.0f && fabsf(target.yaw_rate_rad_s - 2.7f) < 0.001f);
+    v2.yaw_cmd_rad -= 0.03f;
+    ++now;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    assert(target.yaw_rad > 3.0f && target.yaw_rate_rad_s == 0.0f);
+
+    /* 有效的新反向速度必须保留。 */
+    v2.flags = VISION_HOST_FLAG_FF_VALID;
+    v2.yaw_rate_ff_rads = -1.5f;
+    v2.yaw_cmd_rad -= 0.02f;
+    ++now;
+    make_v2_frame(v2frame, &v2, false);
+    vision_frame_receive(v2frame, sizeof(v2frame));
+    vision_target_snapshot(&target);
+    assert(target.yaw_rate_rad_s == -1.5f && vision_host_ff_active);
+
     /* 2026-12-19 v2 长时间无有效帧后允许切回 v1，保持回滚兼容。 */
     const uint32_t frames_before_v1_fallback = target.frame_count;
     now = 1700U;

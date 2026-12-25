@@ -326,6 +326,8 @@ static bool vision_target_decode_v2(const uint8_t *payload_bytes, uint32_t now_m
     const float raw_yaw_imu    = vision_wrap_pi(host_yaw_rad + VISION_HOST_TO_IMU_YAW_OFFSET_RAD);
     const float raw_pitch_imu  = VISION_HOST_TO_IMU_PITCH_SIGN * host_pitch_rad;
 
+    float carried_yaw_ff   = was_v2 ? vision_target.yaw_rate_rad_s : 0.0f;
+    float carried_pitch_ff = was_v2 ? vision_target.pitch_rate_rad_s : 0.0f;
     float yaw_imu_rad   = raw_yaw_imu;
     float pitch_imu_rad = raw_pitch_imu;
     if (mode == VISION_COMMAND_RELEASE)
@@ -352,13 +354,21 @@ static bool vision_target_decode_v2(const uint8_t *payload_bytes, uint32_t now_m
         const float pitch_delta = clamp_float(raw_pitch_imu - vision_v2_pitch_target,
                                               -VISION_TARGET_MAX_STEP_RAD, VISION_TARGET_MAX_STEP_RAD);
         vision_v2_pitch_target += pitch_delta;
+
+        /* 只清除与本轴目标增量反向的旧前馈。新帧有效前馈在下方直接覆盖。 */
+        if (yaw_delta * carried_yaw_ff < 0.0f)
+        {
+            carried_yaw_ff = 0.0f;
+        }
+        if (pitch_delta * carried_pitch_ff < 0.0f)
+        {
+            carried_pitch_ff = 0.0f;
+        }
         yaw_imu_rad   = vision_v2_yaw_target;
         pitch_imu_rad = vision_v2_pitch_target;
     }
 
     const bool host_ff_valid    = payload.control_active != 0U && (payload.flags & VISION_HOST_FLAG_FF_VALID) != 0U && isfinite(payload.yaw_rate_ff_rads) && isfinite(payload.pitch_rate_ff_rads);
-    float      carried_yaw_ff   = was_v2 ? vision_target.yaw_rate_rad_s : 0.0f;
-    float      carried_pitch_ff = was_v2 ? vision_target.pitch_rate_rad_s : 0.0f;
     if (!was_v2)
     {
 #if VISION_VELOCITY_FF_ENABLE

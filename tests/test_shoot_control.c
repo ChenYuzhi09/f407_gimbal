@@ -460,7 +460,8 @@ static void test_v2_net_angle_and_timeout(void)
     shoot_control_update(&request, 20180U);
     assert(!shoot_control.status.trigger && shoot_control.status.last_dispatched_fire_id == 21U);
 
-    /* 超时未获授权的请求到期作废：过期后操作手补按扳机也不能把旧请求补发出来。 */
+    /* 超时未获授权的请求到期作废：TTL Watch 可调（默认 50 ms），边界前保留、到期即弃且补按扳机不补发。 */
+    assert(shoot_pending_ttl_ms == 50U);
     uint32_t dropped0 = shoot_control.status.dropped_fire_count;
     request.operator_authorized = false;
     request.fire_req_id = 22U;
@@ -470,14 +471,34 @@ static void test_v2_net_angle_and_timeout(void)
     assert(shoot_control.status.pending_fire_count == 1U);
     request.host_fire_request = false;
     request.fire_request = false;
-    test_cycle_feedback(20300U, 7000, 0);
-    shoot_control_update(&request, 20300U);
+    test_cycle_feedback(20249U, 7000, 0); /* TTL=50 ms，第 49 ms 仍未过期。 */
+    shoot_control_update(&request, 20249U);
+    assert(shoot_control.status.pending_fire_count == 1U && !shoot_control.status.trigger);
+    test_cycle_feedback(20250U, 7000, 0); /* 第 50 ms 到期作废。 */
+    shoot_control_update(&request, 20250U);
     assert(shoot_control.status.pending_fire_count == 0U && shoot_control.status.dropped_fire_count == dropped0 + 1U);
     request.operator_authorized = true;
     request.fire_request = true;
-    test_cycle_feedback(20301U, 7000, 0);
-    shoot_control_update(&request, 20301U);
+    test_cycle_feedback(20251U, 7000, 0);
+    shoot_control_update(&request, 20251U);
     assert(!shoot_control.status.trigger && shoot_control.status.last_dispatched_fire_id == 21U);
+
+    /* Watch 改写 TTL 为 35 ms 后按新 TTL 到期。 */
+    shoot_pending_ttl_ms = 35U;
+    request.operator_authorized = false;
+    request.fire_req_id = 23U;
+    request.host_fire_request = true;
+    request.fire_request = true;
+    test_cycle_feedback(20260U, 7000, 0);
+    shoot_control_update(&request, 20260U);
+    request.host_fire_request = false;
+    request.fire_request = false;
+    test_cycle_feedback(20294U, 7000, 0);
+    shoot_control_update(&request, 20294U);
+    assert(shoot_control.status.pending_fire_count == 1U);
+    test_cycle_feedback(20295U, 7000, 0);
+    shoot_control_update(&request, 20295U);
+    assert(shoot_control.status.pending_fire_count == 0U);
 }
 
 /* 2026-12-25 验证 v2 单发进入解卡后，1 ms 触发脉冲结束与 65 ms 单发窗都不会中途撤销解卡；松扳机立即取消。 */

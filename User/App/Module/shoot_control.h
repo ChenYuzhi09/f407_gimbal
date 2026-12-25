@@ -125,6 +125,8 @@ typedef struct
 extern volatile float shoot_feeder_rate_hz;
 /* 2026-12-18 默认开启：v1 fire 脉冲回落 / v2 单发 ID 接受后保持 65 ms 完成拨弹动作。 */
 extern volatile bool shoot_feeder_hold_enabled;
+/* 2026-12-25 v2 挂起请求超时 TTL（ms），默认 50，Watch 可在 35~100 ms 间现场微调。 */
+extern volatile uint32_t shoot_pending_ttl_ms;
 extern ShootControl shoot_control;
 extern FeederJam shoot_feeder_jam;
 /* 2026-12-19 延迟测量快照，供调试器 Watch 查看（不改上行协议）。 */

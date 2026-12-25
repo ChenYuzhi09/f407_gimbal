@@ -27,7 +27,8 @@
 /* 2026-12-25 v2 单发挂起队列：主机每次只拉 1 帧（10 ms）fire=1，挂起窗用于跨过短暂的互锁毛刺，
  * 队列深度限制在 4 发以内，避免许可恢复后无限补发积压的旧请求。 */
 #define SHOOT_PENDING_QUEUE_SIZE 4U
-#define SHOOT_PENDING_TIMEOUT_MS 100U
+/* 2026-12-25 默认 50 ms：足以跨过 1~2 拍互锁毛刺，又避免小陀螺 35~45 ms 最佳窗口内补发严重过期的弹。 */
+#define SHOOT_PENDING_TIMEOUT_MS 50U
 #define SHOOT_FEEDBACK_TIMEOUT_MS 50U
 #define SHOOT_FRICTION_READY_ERROR_RATIO 0.10f /* 达速判定：带方向误差不超过目标的 10%。 */
 #define SHOOT_FRICTION_READY_CONFIRM_MS 50U /* 三轮首次连续达速 50 ms 后锁定拨弹许可，之后掉速不撤销。 */
@@ -48,6 +49,8 @@ static const float shoot_direction[C610_MOTOR_NUM] = {
 volatile float shoot_feeder_rate_hz = 20.0f;
 /* 2026-12-19 默认开启短保持窗口：fire 脉冲回落后继续拨弹 65 ms 完成单发，重复 ID 不续期。 */
 volatile bool shoot_feeder_hold_enabled = true;
+/* 2026-12-25 Watch 可调：v2 挂起请求超时 ms，默认 50 ms（设 0 则只允许当拍立即执行，不留挂起）。 */
+volatile uint32_t shoot_pending_ttl_ms = SHOOT_PENDING_TIMEOUT_MS;
 
 ShootControl shoot_control;
 FeederJam shoot_feeder_jam;
@@ -165,6 +168,7 @@ void shoot_control_init(void)
     memset((void *) &shoot_timing, 0, sizeof(shoot_timing));
     shoot_trigger_prev = false;
     shoot_feeder_hold_enabled = true;
+    shoot_pending_ttl_ms = SHOOT_PENDING_TIMEOUT_MS;
     for (unsigned i = 0; i < SHOOT_FRICTION_MOTOR_NUM; ++i)
     {
         PID_InitWithParam(&shoot_control.speed_pid[i], PID_POSITION, &shoot_friction_pid_defaults[i]);
@@ -439,7 +443,7 @@ static void shoot_pending_expire(uint32_t now_ms)
     while (shot_queue.count > 0U)
     {
         const uint32_t since_ms = shot_queue.items[shot_queue.head].since_ms;
-        if ((uint32_t) (now_ms - since_ms) < SHOOT_PENDING_TIMEOUT_MS)
+        if ((uint32_t) (now_ms - since_ms) < shoot_pending_ttl_ms)
         {
             break;
         }

@@ -36,7 +36,12 @@
 #define VISION_V2_RX_FRAME_SIZE (3U + VISION_V2_RX_PAYLOAD_SIZE + 3U)
 #define VISION_MAX_RX_FRAME_SIZE VISION_V2_RX_FRAME_SIZE
 
-/* 上行 flags 位定义：bit0 自瞄开启，bit1 IMU 有效，bit2 四元数有效。 */
+/* 当前上位机颜色编码，未接裁判系统时由 Watch 指定。 */
+#define VISION_ENEMY_UNKNOWN 0U
+#define VISION_ENEMY_RED 1U
+#define VISION_ENEMY_BLUE 2U
+
+/* 上行 flags 位定义：bit0 操作手请求自瞄，bit1 IMU 有效，bit2 四元数有效。 */
 #define VISION_FLAG_AIM_ENABLED 0x01U
 #define VISION_FLAG_IMU_VALID 0x02U
 #define VISION_FLAG_QUAT_VALID 0x04U
@@ -47,7 +52,7 @@
 #define VISION_STATUS_FRICTION_READY 0x0001U
 #define VISION_STATUS_FEEDER_READY 0x0002U
 #define VISION_STATUS_FF_ACTIVE 0x0004U
-/* v2 上行 error_code 位定义。 */
+/* v2 上行 error_code 位定义，记录本次启动以来出现过的错误。 */
 #define VISION_ERROR_CRC 0x0001U
 #define VISION_ERROR_FRAME 0x0002U
 #define VISION_ERROR_TARGET_REJECTED 0x0004U
@@ -57,7 +62,7 @@
 typedef struct
 {
     uint16_t seq;                   /* 下位机单调递增帧号。 */
-    uint8_t enemy_color;            /* 0=RED，1=BLUE。 */
+    uint8_t enemy_color;            /* 0=未知，1=RED，2=BLUE。 */
     uint8_t flags;                  /* VISION_FLAG_* 位组合。 */
     float quat_wxyz[4];             /* IMU 系到世界 Z-up 系四元数 [w, x, y, z]。 */
     float yaw_imu_rad;              /* 惯性系 yaw，rad，+CCW。 */
@@ -168,6 +173,7 @@ extern McuToHostPayload vision_tx_payload;
 extern McuToHostPayloadV2 vision_tx_payload_v2;
 /* 当前生效协议版本：默认 v1，收到合法 v2 帧后自动切到 v2 上行。 */
 extern volatile uint8_t vision_protocol_version;
+extern volatile uint8_t vision_enemy_color;
 /* 主机 v2 速度前馈增益，Watch 可调（0~1），2026-12-25 起默认 1.0 全量补偿。 */
 extern volatile float vision_host_ff_gain;
 /* 当前主机速度前馈是否有效生效；用于 v2 status_flags.bit2。 */

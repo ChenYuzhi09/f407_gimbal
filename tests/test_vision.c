@@ -214,7 +214,7 @@ int main(void)
     memcpy(&seq, &tx_frame[1], sizeof(seq));
     assert(tx_count == 1U && seq == 0U);
     assert(tx_frame[0] == VISION_FRAME_HEADER && tx_frame[VISION_TX_FRAME_SIZE - 1U] == VISION_FRAME_FOOTER);
-    assert(tx_frame[3] == 0U);
+    assert(tx_frame[3] == 1U); /* 己方蓝，敌方红。 */
     /* 2026-12-18 手动模式仅上报 IMU/四元数有效（0x06），自瞄请求开启后附加 AIM_ENABLED 位（0x07）。 */
     assert(tx_frame[4] == (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID));
     assert(tx_frame[4] == 0x06U);
@@ -228,13 +228,14 @@ int main(void)
     assert(vision_float_decode(&tx_frame[57]) == 0.12f && vision_float_decode(&tx_frame[61]) == 0.34f);
     assert(vision_float_decode(&tx_frame[65]) == 24.0f && vision_float_decode(&tx_frame[69]) == 100.0f);
 
-    /* 2026-12-23 只拨到自瞄档但尚未真正接管时 aim_enabled 仍为 0。 */
+    /* 尚无目标时也必须先发出请求，否则主机不会下发首个目标。 */
+    vision_control.status.target_valid = false;
     vision_control.status.requested = true;
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
     assert(tx_count == 2U && seq == 1U);
-    assert(tx_frame[4] == 0x06U);
-    /* 只有真正执行上位机自瞄目标（target_valid）才置位 AIM_ENABLED。 */
+    assert(tx_frame[4] == 0x07U);
+    /* 接管后保持请求。 */
     vision_control.status.target_valid = true;
     vision_send_attitude();
     memcpy(&seq, &tx_frame[1], sizeof(seq));
@@ -305,12 +306,24 @@ int main(void)
     assert(vision_host_ff_active);
 
     /* v2 上行 90 字节：CRC、扩展字段和状态位布局。 */
+    vision_control.status.requested = false;
+    vision_control.status.target_valid = true;
+    vision_enemy_color = 2U;
+    vision_send_attitude();
+    assert(tx_frame[5] == 2U && tx_frame[6] == 0x06U);
+    vision_enemy_color = 99U;
+    vision_send_attitude();
+    assert(tx_frame[5] == 0U);
+    vision_enemy_color = 1U;
+    vision_control.status.requested = true;
+    vision_control.status.target_valid = false;
     shoot_control.status.friction_ready = true;
     shoot_control.status.feeder_ready = true;
     shoot_control.status.last_fire_ack_id = 7U;
     shoot_control.status.shots_fired_count = 3U;
     vision_send_attitude();
     assert(tx_len == VISION_V2_TX_FRAME_SIZE);
+    assert(tx_frame[5] == 1U && tx_frame[6] == 0x07U);
     assert(tx_frame[0] == VISION_FRAME_HEADER && tx_frame[1] == VISION_PROTOCOL_VERSION_2 &&
            tx_frame[2] == VISION_V2_TX_PAYLOAD_SIZE && tx_frame[VISION_V2_TX_FRAME_SIZE - 1U] == VISION_FRAME_FOOTER);
     const uint16_t tx_crc = vision_crc16_ccitt(&tx_frame[1], 2U + VISION_V2_TX_PAYLOAD_SIZE);
@@ -407,6 +420,7 @@ int main(void)
     vision_frame_receive(v2frame, sizeof(v2frame));
     vision_target_snapshot(&target);
     assert(target.frame_count == frames_before_bad + 1U);
+    assert((vision_error_code & VISION_ERROR_FRAME) != 0U); /* 好帧不清除历史告警。 */
 
     /* 2026-12-19 断流超过 100 ms 恢复时按当前 IMU 姿态重同步，避免沿用旧目标猛甩。 */
     now = 1300U;

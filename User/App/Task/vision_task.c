@@ -33,6 +33,8 @@ McuToHostPayload   vision_tx_payload;
 McuToHostPayloadV2 vision_tx_payload_v2;
 /* 默认 v1，收到合法 v2 帧后自动切到 v2 上行，向上位机 protocol_version 切换兼容。 */
 volatile uint8_t vision_protocol_version = VISION_PROTOCOL_VERSION_1;
+/* 己方蓝，敌方红。换边时可通过 Watch 修改，重启恢复红色。 */
+volatile uint8_t vision_enemy_color = VISION_ENEMY_RED;
 /* 2026-12-18 主机 v2 速度前馈增益，联调按 0.5 -> 1.0 渐进放开。 */
 volatile float vision_host_ff_gain = VISION_HOST_FF_GAIN_DEFAULT;
 volatile bool  vision_host_ff_active;
@@ -101,14 +103,16 @@ static uint16_t vision_crc16_ccitt(const uint8_t *data, size_t len)
     return crc;
 }
 
-/* 2026-12-17 填充 72 字节 v1 上行负载；F407 无底盘倾角与裁判回传，对应字段固定为 0。 */
+/* 2026-12-17 填充 72 字节 v1 上行负载；v2 共用此上行前缀。 */
 static void vision_attitude_encode(McuToHostPayload *payload, uint16_t seq)
 {
     memset(payload, 0, sizeof(*payload));
     payload->seq         = seq;
-    payload->enemy_color = 0U;
-    /* 2026-12-23 aim_enabled 只跟随真正在执行上位机目标的视觉接管，手动/失能/离线一律为 0。 */
-    payload->flags = (uint8_t) (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID | (vision_control.status.target_valid ? VISION_FLAG_AIM_ENABLED : 0U));
+    const uint8_t color = vision_enemy_color;
+    payload->enemy_color = (color == VISION_ENEMY_RED || color == VISION_ENEMY_BLUE) ? color : VISION_ENEMY_UNKNOWN;
+    /* 主机收到请求后才下发控制。目标有效性只用于本地接管，不能反过来阻塞上行请求。 */
+    payload->flags = (uint8_t) (VISION_FLAG_IMU_VALID | VISION_FLAG_QUAT_VALID |
+                               (vision_control.status.requested ? VISION_FLAG_AIM_ENABLED : 0U));
     memcpy(payload->quat_wxyz, ins_info.imu.quaternion, sizeof(payload->quat_wxyz));
     payload->yaw_imu_rad   = ins_info.control.angle_rad.yaw;
     payload->pitch_imu_rad = ins_info.control.angle_rad.pitch;

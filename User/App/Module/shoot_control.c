@@ -24,6 +24,10 @@
 #define SHOOT_FEEDER_POCKET_ANGLE_DEG 45.0f
 #define SHOOT_FIRE_HISTORY_SIZE 16U
 #define SHOOT_FIRE_DEDUP_WINDOW_MS 500U
+/* 2026-12-25 v2 单发挂起队列：主机每次只拉 1 帧（10 ms）fire=1，挂起窗用于跨过短暂的互锁毛刺，
+ * 队列深度限制在 4 发以内，避免许可恢复后无限补发积压的旧请求。 */
+#define SHOOT_PENDING_QUEUE_SIZE 4U
+#define SHOOT_PENDING_TIMEOUT_MS 100U
 #define SHOOT_FEEDBACK_TIMEOUT_MS 50U
 #define SHOOT_FRICTION_READY_ERROR_RATIO 0.10f /* 达速判定：带方向误差不超过目标的 10%。 */
 #define SHOOT_FRICTION_READY_CONFIRM_MS 50U /* 三轮首次连续达速 50 ms 后锁定拨弹许可，之后掉速不撤销。 */
@@ -83,8 +87,25 @@ static struct
     uint8_t next_slot;
     float last_feeder_angle_deg;
     float feeder_angle_accum_deg;
+    float angle_step_deg;
     bool angle_valid;
 } fire_id_state;
+
+/* 2026-12-25 v2 单发请求队列与当前弹位进度，独立于手动电平触发路径。 */
+static struct
+{
+    struct
+    {
+        uint16_t id;
+        uint32_t since_ms;
+    } items[SHOOT_PENDING_QUEUE_SIZE];
+    uint8_t head;
+    uint8_t count;
+    bool active_valid;
+    float active_progress_deg;
+    uint32_t active_feed_ms;
+    uint32_t last_tick_ms;
+} shot_queue;
 
 typedef struct
 {
@@ -140,6 +161,7 @@ void shoot_control_init(void)
     memset(friction_state, 0, sizeof(friction_state));
     memset(&feeder_cycle, 0, sizeof(feeder_cycle));
     memset(&fire_id_state, 0, sizeof(fire_id_state));
+    memset(&shot_queue, 0, sizeof(shot_queue));
     memset((void *) &shoot_timing, 0, sizeof(shoot_timing));
     shoot_trigger_prev = false;
     shoot_feeder_hold_enabled = true;
@@ -370,75 +392,217 @@ static void shoot_timing_reset_shot(void)
     shoot_timing.fire_to_load_ms = 0U;
 }
 
-/* 2026-12-19 v2 单发去重：同一 ID 只接受一次；主机 fire=1 即使因扳机未按/互锁被拒绝也回报 ack。 */
-static bool shoot_fire_id_process(const ShootRequest *request, bool run_permit, uint32_t now_ms)
+/* 2026-12-25 检查 fire_req_id 是否已在挂起队列中，避免同一 ID 的重复 fire=1 帧重复入队。 */
+static bool shoot_pending_contains(uint16_t id)
 {
-    if (!request->fire_req_id_valid || !request->host_fire_request)
+    for (unsigned i = 0; i < shot_queue.count; ++i)
     {
-        return false;
+        const unsigned slot = (shot_queue.head + i) % SHOOT_PENDING_QUEUE_SIZE;
+        if (shot_queue.items[slot].id == id)
+        {
+            return true;
+        }
     }
-    const uint16_t id = request->fire_req_id;
-    if (!shoot_timing.fire_cmd_valid || shoot_timing.fire_req_id != id ||
-        (uint32_t) (now_ms - shoot_timing.fire_cmd_ms) > SHOOT_FIRE_DEDUP_WINDOW_MS)
+    return false;
+}
+
+/* 2026-12-25 挂起队列追加新 ID；队列满时丢弃最旧请求并累计丢单计数，保证队列里总是最新意图。 */
+static void shoot_pending_push(uint16_t id, uint32_t now_ms)
+{
+    if (shot_queue.count >= SHOOT_PENDING_QUEUE_SIZE)
     {
-        shoot_timing.fire_req_id = id;
-        shoot_timing.fire_cmd_valid = true;
-        shoot_timing.fire_cmd_ms = now_ms;
+        shot_queue.head = (uint8_t) ((shot_queue.head + 1U) % SHOOT_PENDING_QUEUE_SIZE);
+        --shot_queue.count;
+        ++shoot_control.status.dropped_fire_count;
     }
-    shoot_control.status.last_fire_ack_id = id;
-    if (!request->fire_request)
+    const unsigned slot = (shot_queue.head + shot_queue.count) % SHOOT_PENDING_QUEUE_SIZE;
+    shot_queue.items[slot].id = id;
+    shot_queue.items[slot].since_ms = now_ms;
+    ++shot_queue.count;
+}
+
+/* 2026-12-25 弹出队首待执行 ID。 */
+static uint16_t shoot_pending_pop(void)
+{
+    const uint16_t id = shot_queue.items[shot_queue.head].id;
+    if (shot_queue.count > 0U)
     {
-        return false;
+        shot_queue.head = (uint8_t) ((shot_queue.head + 1U) % SHOOT_PENDING_QUEUE_SIZE);
+        --shot_queue.count;
     }
-    if (shoot_fire_id_seen(id, now_ms))
+    return id;
+}
+
+/* 2026-12-25 清理超过挂起时限的队首 ID（按到达先后入队，只有队首超时才继续检查下一个）。 */
+static void shoot_pending_expire(uint32_t now_ms)
+{
+    while (shot_queue.count > 0U)
     {
-        return false;
+        const uint32_t since_ms = shot_queue.items[shot_queue.head].since_ms;
+        if ((uint32_t) (now_ms - since_ms) < SHOOT_PENDING_TIMEOUT_MS)
+        {
+            break;
+        }
+        (void) shoot_pending_pop();
+        ++shoot_control.status.dropped_fire_count;
     }
-    if (!run_permit)
+}
+
+/* 2026-12-25 退出使能或切换来源等硬取消时清空挂起队列，防止切换后延迟误发。 */
+static void shoot_pending_clear(void)
+{
+    shot_queue.head = 0U;
+    shot_queue.count = 0U;
+}
+
+/* 2026-12-25 每拍先算一次拨弹输出轴净角增量（跨 ±180° 回绕），供进度与发数计数共用同一基准。 */
+static void shoot_angle_step_update(void)
+{
+    const float angle_deg = shoot_control.measure.feeder_angle_deg;
+    fire_id_state.angle_step_deg = 0.0f;
+    if (!shoot_control.measure.online[SHOOT_FEEDER] || !isfinite(angle_deg))
     {
-        return false;
+        fire_id_state.angle_valid = false;
+        return;
     }
+    if (fire_id_state.angle_valid)
+    {
+        fire_id_state.angle_step_deg = remainderf(angle_deg - fire_id_state.last_feeder_angle_deg, 360.0f);
+    }
+    fire_id_state.last_feeder_angle_deg = angle_deg;
+    fire_id_state.angle_valid = true;
+}
+
+/* 2026-12-25 开始执行一个新接受的 fire_req_id（单槽预算 45°），同一 ID 只会进入这里一次。 */
+static void shoot_v2_shot_start(uint16_t id, uint32_t now_ms)
+{
+    shot_queue.active_valid = true;
+    shot_queue.active_progress_deg = 0.0f;
+    shot_queue.active_feed_ms = 0U;
+    shoot_fire_id_record(id, now_ms);
+    shoot_control.status.last_dispatched_fire_id = id;
     shoot_timing_reset_shot();
     shoot_timing.trigger_valid = true;
     shoot_timing.trigger_ms = now_ms;
     shoot_timing.fire_to_trigger_ms = now_ms - shoot_timing.fire_cmd_ms;
-    shoot_fire_id_record(id, now_ms);
-    return true;
 }
 
-/* 2026-12-18 按拨弹输出轴累计单向 45° 判断完成一次拨弹动作并累加发弹计数。 */
+/* 2026-12-25 推进 v2 单发状态机：新 ID 入挂起队列，许可与扳机同时满足时按单槽净 45° 推进，
+ * 到角即停（不盲目多转 65 ms），最多允许 65 ms 有效拨弹时间（解卡期间暂停计时，但解卡不被单发脉冲撤销）。
+ * 返回本拍是否给拨弹正转目标。 */
+static bool shoot_v2_feed_active(const ShootRequest *request, bool source_changed,
+                                 uint32_t now_ms, bool *dispatch_pulse)
+{
+    uint32_t dt_ms = now_ms - shot_queue.last_tick_ms;
+    if (dt_ms == 0U || dt_ms > 20U)
+    {
+        dt_ms = 1U;
+    }
+    shot_queue.last_tick_ms = now_ms;
+    *dispatch_pulse = false;
+
+    /* 主机每次拉高一帧 fire=1 即入队；ACK 无论后续是否立刻执行都先回报。 */
+    if (request->host_fire_request)
+    {
+        const uint16_t id = request->fire_req_id;
+        if (!shoot_timing.fire_cmd_valid || shoot_timing.fire_req_id != id ||
+            (uint32_t) (now_ms - shoot_timing.fire_cmd_ms) > SHOOT_FIRE_DEDUP_WINDOW_MS)
+        {
+            shoot_timing.fire_req_id = id;
+            shoot_timing.fire_cmd_valid = true;
+            shoot_timing.fire_cmd_ms = now_ms;
+        }
+        shoot_control.status.last_fire_ack_id = id;
+        if (!shoot_fire_id_seen(id, now_ms) && !shoot_pending_contains(id))
+        {
+            shoot_pending_push(id, now_ms);
+        }
+    }
+    shoot_pending_expire(now_ms);
+
+    const bool operator_ok = request->enabled && request->operator_authorized;
+    if (!operator_ok || source_changed)
+    {
+        /* 授权或使能失效立即取消当前未完成单发，拨弹电机停止（由下方 can_feed 门控保证）。 */
+        shot_queue.active_valid = false;
+        if (!request->enabled || source_changed)
+        {
+            /* OFF/G/切换来源属硬取消，连挂起意图一并清空；单纯松扳机只停转，挂起 ID 最多保留 100 ms 并到期作废。 */
+            shoot_pending_clear();
+        }
+    }
+
+    const bool can_feed = operator_ok && !source_changed && shoot_control.status.run_permit;
+    const bool jam_recovering = shoot_feeder_jam.status.state != FEEDER_JAM_IDLE &&
+        shoot_feeder_jam.status.state != FEEDER_JAM_FORWARD;
+    if (can_feed && shot_queue.active_valid)
+    {
+        shot_queue.active_progress_deg += fire_id_state.angle_step_deg;
+        if (!jam_recovering)
+        {
+            shot_queue.active_feed_ms += dt_ms;
+        }
+    }
+
+    /* 完成当前单槽后立即衔接下一个挂起 ID（队列内多个请求连续完成，中间不停车也不超转）。 */
+    unsigned guard = 0U;
+    while (can_feed && guard < SHOOT_PENDING_QUEUE_SIZE)
+    {
+        ++guard;
+        if (!shot_queue.active_valid || shot_queue.active_progress_deg >= SHOOT_FEEDER_POCKET_ANGLE_DEG)
+        {
+            if (shot_queue.count == 0U)
+            {
+                shot_queue.active_valid = false;
+                break;
+            }
+            const uint16_t id = shoot_pending_pop();
+            shoot_v2_shot_start(id, now_ms);
+            feeder_cycle.source = request->source;
+            feeder_cycle.remote_source = request->remote_source;
+            feeder_cycle.vehicle_mode = request->vehicle_mode;
+            *dispatch_pulse = true;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (shot_queue.active_valid && !jam_recovering &&
+        shot_queue.active_feed_ms >= SHOOT_FEEDER_HOLD_TIMEOUT_MS)
+    {
+        ++shoot_control.status.incomplete_shot_count;
+        shot_queue.active_valid = false;
+    }
+    shoot_control.status.active_shot_progress_deg = shot_queue.active_valid ?
+        shot_queue.active_progress_deg : 0.0f;
+    shoot_control.status.pending_fire_count = shot_queue.count;
+    return can_feed && shot_queue.active_valid;
+}
+
+/* 2026-12-25 按输出轴净正向角度累计 45° 递增一次发数：反向退弹扣除额度避免重复计数，
+ * 停顿期间保留已有零头，不再像旧逻辑一样每次进出 IDLE 把半槽进度清零。 */
 static void shoot_feeder_shot_count_update(bool counting, uint32_t now_ms)
 {
-    const float angle_deg = shoot_control.measure.feeder_angle_deg;
-    if (!counting || !shoot_control.measure.online[SHOOT_FEEDER] || !isfinite(angle_deg))
+    if (!counting)
     {
-        fire_id_state.angle_valid = false;
-        fire_id_state.feeder_angle_accum_deg = 0.0f;
         return;
     }
-    if (!fire_id_state.angle_valid)
+    float accum = fire_id_state.feeder_angle_accum_deg + fire_id_state.angle_step_deg;
+    accum = clamp_float(accum, -SHOOT_FEEDER_POCKET_ANGLE_DEG * 0.5f, SHOOT_FEEDER_POCKET_ANGLE_DEG * 2.0f);
+    fire_id_state.feeder_angle_accum_deg = accum;
+    while (fire_id_state.feeder_angle_accum_deg >= SHOOT_FEEDER_POCKET_ANGLE_DEG)
     {
-        fire_id_state.last_feeder_angle_deg = angle_deg;
-        fire_id_state.angle_valid = true;
-        return;
-    }
-    const float delta = remainderf(angle_deg - fire_id_state.last_feeder_angle_deg, 360.0f);
-    fire_id_state.last_feeder_angle_deg = angle_deg;
-    if (delta > 0.0f)
-    {
-        fire_id_state.feeder_angle_accum_deg += delta;
-        while (fire_id_state.feeder_angle_accum_deg >= SHOOT_FEEDER_POCKET_ANGLE_DEG)
+        fire_id_state.feeder_angle_accum_deg -= SHOOT_FEEDER_POCKET_ANGLE_DEG;
+        ++shoot_control.status.shots_fired_count;
+        if (!shoot_timing.complete_valid)
         {
-            fire_id_state.feeder_angle_accum_deg -= SHOOT_FEEDER_POCKET_ANGLE_DEG;
-            ++shoot_control.status.shots_fired_count;
-            if (!shoot_timing.complete_valid)
+            shoot_timing.feeder_complete_ms = now_ms;
+            shoot_timing.complete_valid = true;
+            if (shoot_timing.trigger_valid)
             {
-                shoot_timing.feeder_complete_ms = now_ms;
-                shoot_timing.complete_valid = true;
-                if (shoot_timing.trigger_valid)
-                {
-                    shoot_timing.trigger_to_complete_ms = now_ms - shoot_timing.trigger_ms;
-                }
+                shoot_timing.trigger_to_complete_ms = now_ms - shoot_timing.trigger_ms;
             }
         }
     }
@@ -457,14 +621,27 @@ static void shoot_feeder_update(const ShootRequest *request, const ShootFeedback
     shoot_control.status.run_permit = active && request->run_permit && rate_valid &&
         feedback->friction_online &&
         (request->source != SHOOT_SOURCE_VISION || shoot_control.status.friction_ready);
+    const bool is_v2 = request->fire_req_id_valid;
+    bool feed_active = false;
     if (request->fire_req_id_valid)
     {
-        /* v2：只在首次接受新 fire_req_id 的本周期产生拨弹触发脉冲。 */
-        shoot_control.status.trigger = shoot_fire_id_process(request, shoot_control.status.run_permit, now_ms);
+        /* v2：挂起队列接 10 ms 脉冲，按单槽净 45° 完成一发；触发脉冲每发一次、仅 1 拍供 Watch 观察。 */
+        bool dispatch_pulse = false;
+        const bool source_changed = shot_queue.active_valid &&
+            (request->source != feeder_cycle.source || request->remote_source != feeder_cycle.remote_source ||
+             request->vehicle_mode != feeder_cycle.vehicle_mode);
+        feed_active = shoot_v2_feed_active(request, source_changed, now_ms, &dispatch_pulse);
+        shoot_control.status.trigger = dispatch_pulse;
+        shoot_control.status.feeder_state = !feed_active ? SHOOT_FEEDER_IDLE :
+            (dispatch_pulse ? SHOOT_FEEDER_RUN : SHOOT_FEEDER_HOLD);
     }
     else
     {
         shoot_control.status.trigger = request->fire_request && shoot_control.status.run_permit;
+        shoot_pending_clear();
+        shot_queue.active_valid = false;
+        shoot_control.status.pending_fire_count = 0U;
+        shoot_control.status.active_shot_progress_deg = 0.0f;
     }
     /* 2026-12-19 v1/手动电平触发也记录拨弹启动时刻，便于无 v2 ID 时测延迟。 */
     if (!request->fire_req_id_valid && shoot_control.status.trigger && !shoot_trigger_prev)
@@ -479,27 +656,36 @@ static void shoot_feeder_update(const ShootRequest *request, const ShootFeedback
     shoot_trigger_prev = shoot_control.status.trigger;
     const bool load_event = shoot_control.status.load_event && !jam_recovering &&
         shoot_control.measure.feeder_rpm * shoot_direction[SHOOT_FEEDER] > 0.0f;
-    shoot_feeder_cycle_state_update(request, load_event, jam_recovering, now_ms);
-    const float feeder_request = shoot_control.status.feeder_state != SHOOT_FEEDER_IDLE ? requested_rpm : 0.0f;
+    if (!is_v2)
+    {
+        shoot_feeder_cycle_state_update(request, load_event, jam_recovering, now_ms);
+    }
+    const float feeder_request = (is_v2 ? feed_active : (shoot_control.status.feeder_state != SHOOT_FEEDER_IDLE)) ?
+        requested_rpm : 0.0f;
     const float previous_target_rpm = shoot_control.target.feeder_rpm;
     float target_rpm = feeder_jam_update(&shoot_feeder_jam, feeder_request,
         measured_rpm * shoot_direction[SHOOT_FEEDER],
         feedback->feeder_current,
         shoot_control.measure.feeder_angle_deg, now_ms);
-    /* 保持期间刚进入解卡，也在本周期撤销保持，不等待下一拍或保持超时。 */
-    if (shoot_control.status.feeder_state == SHOOT_FEEDER_HOLD &&
-        shoot_feeder_jam.status.state != FEEDER_JAM_FORWARD)
+    if (!is_v2)
     {
-        shoot_control.status.feeder_state = SHOOT_FEEDER_IDLE;
-        target_rpm = feeder_jam_update(&shoot_feeder_jam, 0.0f,
-            measured_rpm * shoot_direction[SHOOT_FEEDER], feedback->feeder_current,
-            shoot_control.measure.feeder_angle_deg, now_ms);
+        /* 手动路径保持原有保持期间解卡即取消规则；v2 解卡由单发状态机在授权下完成整个恢复过程。 */
+        if (shoot_control.status.feeder_state == SHOOT_FEEDER_HOLD &&
+            shoot_feeder_jam.status.state != FEEDER_JAM_FORWARD)
+        {
+            shoot_control.status.feeder_state = SHOOT_FEEDER_IDLE;
+            target_rpm = feeder_jam_update(&shoot_feeder_jam, 0.0f,
+                measured_rpm * shoot_direction[SHOOT_FEEDER], feedback->feeder_current,
+                shoot_control.measure.feeder_angle_deg, now_ms);
+        }
     }
     shoot_control.target.feeder_rpm = target_rpm;
     shoot_control.target.feeder_rate_hz = target_rpm / SHOOT_FEEDER_RPM_PER_HZ;
     shoot_control.status.feeder_ready = shoot_control.measure.online[SHOOT_FEEDER] && !jam_recovering;
+    /* 角度增量是过去 1 ms 已执行转动产生的，用上一拍驱动指令或本拍正转需求判断计数，
+     * 保证完成 45° 后停机的当拍增量仍被计入。 */
     shoot_feeder_shot_count_update(shoot_control.status.run_permit &&
-        shoot_control.status.feeder_state != SHOOT_FEEDER_IDLE, now_ms);
+        (previous_target_rpm != 0.0f || feeder_request > 0.0f), now_ms);
 
     if (!active)
     {
@@ -532,6 +718,7 @@ void shoot_control_update(const ShootRequest *request, uint32_t now_ms)
     shoot_control.status.fire_request = request->fire_request;
     shoot_control.status.operator_authorized = request->operator_authorized;
     const ShootFeedback feedback = shoot_measure_update(now_ms);
+    shoot_angle_step_update();
     shoot_friction_update(request->enabled);
     shoot_friction_ready_update(request->enabled && request->source == SHOOT_SOURCE_VISION, &feedback, now_ms);
     const bool jam_recovering = shoot_feeder_jam.status.state != FEEDER_JAM_IDLE &&

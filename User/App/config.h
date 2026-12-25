@@ -153,7 +153,8 @@ extern const PID_Parameter_Typedef shoot_feeder_pid_defaults;
  * 从最后一帧有效算起总时长不超过 30 ms；ff_active 随超时/失效条件同步清零。 */
 #define VISION_HOST_FF_TIMEOUT_MS    20U
 #define VISION_HOST_FF_DECAY_TIME_MS 10U
-#define VISION_HOST_FF_GAIN_DEFAULT  0.50f
+/* 2026-12-25 实车黑匣子显示 0.5 增益补偿不足、残余滞后偏大，默认改为全量 1.0（Watch 仍可在 0~1 间调）。 */
+#define VISION_HOST_FF_GAIN_DEFAULT  1.0f
 
 /* 2026-12-18 协议 v2 目标角单步跳变保护；切入瞬间先与当前 IMU 姿态同步。 */
 #define VISION_TARGET_MAX_STEP_RAD 0.3491f /* 单帧最多变化约 20°。 */
@@ -285,6 +286,13 @@ extern const PID_Parameter_Typedef shoot_feeder_pid_defaults;
 
 /* 视觉加速度前馈的等效惯量（kg·m²），尚未标定，零值关闭该项。 */
 #define PITCH_INERTIA_FF_DEFAULT_KG_M2 0.0f
+
+/* 2026-12-25 Pitch 速度环 10.5 Hz 耦合模态陷波（gimbal_sysid Pitch 在 10.5 Hz 相干 0.930）。 */
+#define PITCH_RATE_NOTCH_ENABLE     1U
+#define PITCH_RATE_NOTCH_FREQ_HZ    10.5f
+#define PITCH_RATE_NOTCH_DEPTH_DB   (-12.0f)
+#define PITCH_RATE_NOTCH_Q          5.0f
+#define PITCH_RATE_NOTCH_SAMPLE_HZ  1000.0f
 
 /* 折叠轴两端角度和位置控制参数。 */
 #define FOLD_CONTROL_DEFAULT                     FOLD_CONTROL_MIT_PROFILE

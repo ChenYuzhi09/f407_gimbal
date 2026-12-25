@@ -31,6 +31,50 @@ volatile FoldCascadeParameter fold_cascade_param;
 volatile FoldMotionParameter fold_motion_param;
 volatile FoldProfileParameter fold_profile_param;
 
+/* 2026-12-25 清空 Pitch 速度环陷波历史。 */
+static void pitch_rate_notch_reset(PitchRateNotch *notch)
+{
+    notch->x1 = 0.0f;
+    notch->x2 = 0.0f;
+    notch->y1 = 0.0f;
+    notch->y2 = 0.0f;
+}
+
+/* 2026-12-25 按预畸变双线性变换初始化 Pitch 10.5 Hz 二阶陷波系数。 */
+static void pitch_rate_notch_config(PitchRateNotch *notch)
+{
+    const float k = tanf(3.14159265358979323846f * PITCH_RATE_NOTCH_FREQ_HZ / PITCH_RATE_NOTCH_SAMPLE_HZ);
+    const float k2 = k * k;
+    const float pole_zeta = 1.0f / (2.0f * PITCH_RATE_NOTCH_Q);
+    const float zero_zeta = pole_zeta * powf(10.0f, PITCH_RATE_NOTCH_DEPTH_DB / 20.0f);
+    const float a0 = 1.0f + 2.0f * pole_zeta * k + k2;
+    *notch = (PitchRateNotch) {
+        .enabled = PITCH_RATE_NOTCH_ENABLE != 0U,
+        .b0 = (1.0f + 2.0f * zero_zeta * k + k2) / a0,
+        .b1 = 2.0f * (k2 - 1.0f) / a0,
+        .b2 = (1.0f - 2.0f * zero_zeta * k + k2) / a0,
+        .a1 = 2.0f * (k2 - 1.0f) / a0,
+        .a2 = (1.0f - 2.0f * pole_zeta * k + k2) / a0,
+    };
+}
+
+/* 2026-12-25 单拍陷波更新；关闭时直通并清历史。 */
+static float pitch_rate_notch_update(PitchRateNotch *notch, float input)
+{
+    if (!notch->enabled)
+    {
+        pitch_rate_notch_reset(notch);
+        return input;
+    }
+    const float output = notch->b0 * input + notch->b1 * notch->x1 + notch->b2 * notch->x2
+                         - notch->a1 * notch->y1 - notch->a2 * notch->y2;
+    notch->x2 = notch->x1;
+    notch->x1 = input;
+    notch->y2 = notch->y1;
+    notch->y1 = output;
+    return output;
+}
+
 /* 2026-12-11 初始化指定云台的 Pitch PID（比例积分微分）和前馈参数，保持目标及反馈。 */
 void gimbal_control_init(GimbalInfo *gimbal)
 {
@@ -38,6 +82,7 @@ void gimbal_control_init(GimbalInfo *gimbal)
     PID_InitWithParam(&gimbal->pitch.manual.angle, PID_POSITION, &pitch_pid_defaults.manual.angle);
     PID_InitWithParam(&gimbal->pitch.vision.rate, PID_POSITION, &pitch_pid_defaults.vision.rate);
     PID_InitWithParam(&gimbal->pitch.manual.rate, PID_POSITION, &pitch_pid_defaults.manual.rate);
+    pitch_rate_notch_config(&gimbal->pitch.rate_notch);
     gimbal->pitch.feedforward.folded_gravity_nm = PITCH_GRAVITY_FF_DEFAULT_NM;
     gimbal->pitch.feedforward.extended_gravity_cos_nm = PITCH_EXTENDED_GRAVITY_COS_DEFAULT_NM;
     gimbal->pitch.feedforward.extended_gravity_sin_nm = PITCH_EXTENDED_GRAVITY_SIN_DEFAULT_NM;
@@ -337,6 +382,7 @@ static void gimbal_pitch_pid_reset(PitchAxisState *axis)
     PID_Reset(&axis->manual.rate);
     PID_Reset(&axis->vision.angle);
     PID_Reset(&axis->vision.rate);
+    pitch_rate_notch_reset(&axis->rate_notch);
 }
 
 /* 2026-12-06 选择云台模式，衔接目标并在切换控制分支时重置双环。 */
@@ -566,6 +612,7 @@ static void gimbal_pitch_output_update(GimbalInfo *gimbal, float head_down_rad)
     PitchAxisState *const axis = &gimbal->pitch;
     if (axis->status.mode == GIMBAL_PITCH_OFF || axis->status.relock_pending)
     {
+        pitch_rate_notch_reset(&axis->rate_notch);
         axis->output.feedback_nm = 0.0f;
         axis->output.gravity_ff_nm = 0.0f;
         axis->output.accel_ff_nm = 0.0f;
@@ -589,7 +636,7 @@ static void gimbal_pitch_output_update(GimbalInfo *gimbal, float head_down_rad)
     /* 以水平为零，用实测角度补偿重力。负力矩为抬头方向。 */
     const float pitch_position_rad = axis->measure.position_rad;
     const float pitch_angle_rad = axis->measure.angle_deg * DegreesToRadians;
-    axis->output.feedback_nm = loops->rate.Output;
+    axis->output.feedback_nm = pitch_rate_notch_update(&axis->rate_notch, loops->rate.Output);
     const float cos_pitch = cosf(pitch_angle_rad);
     float gravity_nm = -axis->feedforward.folded_gravity_nm * cos_pitch;
     if (gimbal->fold.status.state == GIMBAL_DEPLOY_EXTENDED)
@@ -606,7 +653,6 @@ static void gimbal_pitch_output_update(GimbalInfo *gimbal, float head_down_rad)
     axis->output.accel_ff_nm = vision_reference ? axis->feedforward.inertia_kg_m2 * axis->target.accel_rad_s2 : 0.0f;
     const float pitch = axis->output.feedback_nm + axis->output.gravity_ff_nm +
                         axis->output.accel_ff_nm;
-
     /* 计算结果无效时沿用上一拍力矩，之后仍执行限幅和编码器软限位。 */
     if (isfinite(pitch) && loops->angle.ERRORHandler.Status == PID_ERROR_NONE &&
         loops->rate.ERRORHandler.Status == PID_ERROR_NONE)

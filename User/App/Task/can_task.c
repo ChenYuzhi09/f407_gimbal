@@ -52,8 +52,11 @@ void can_task(void *argument)
     {
         ControlOutput output;
         control_get_output(&output);
+        /* 2026-12-25 CAN1 只有 3 个发送邮箱：0x313 必须紧随 0x311 入队，
+         * 避免此前排在 0x310/折叠之后只剩 0 空闲邮箱而被整拍丢弃、Yaw 速度前馈断续归零。 */
         can_send_pitch_output(&output); /* CAN1 0x002，Pitch 电机使能或力矩。 */
         can_send_yaw_input(&output);    /* CAN1 0x311，发给下板的 Yaw 目标和反馈。 */
+        can_send_yaw_reference(&output); /* CAN1 0x313，同一拍的 Yaw 参考角速度与角加速度。 */
         can_send_shoot();               /* CAN2 0x200，发射电机电流。 */
         const uint32_t now = HAL_GetTick();
         if ((uint32_t) (now - last_chassis_tx_ms) >= CHASSIS_TX_PERIOD_MS)
@@ -68,8 +71,6 @@ void can_task(void *argument)
                 last_fold_tx_ms = now;
             }
         }
-
-        can_send_yaw_reference(&output); /* 余下邮箱发送 0x313，遥控和折叠先入队。 */
         osDelayUntil(&task_tick, 1);
     }
 }

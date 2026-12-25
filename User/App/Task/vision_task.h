@@ -168,7 +168,7 @@ extern McuToHostPayload vision_tx_payload;
 extern McuToHostPayloadV2 vision_tx_payload_v2;
 /* 当前生效协议版本：默认 v1，收到合法 v2 帧后自动切到 v2 上行。 */
 extern volatile uint8_t vision_protocol_version;
-/* 主机 v2 速度前馈增益，Watch 可调，联调按 0.5 -> 1.0 渐进放开。 */
+/* 主机 v2 速度前馈增益，Watch 可调（0~1），2026-12-25 起默认 1.0 全量补偿。 */
 extern volatile float vision_host_ff_gain;
 /* 当前主机速度前馈是否有效生效；用于 v2 status_flags.bit2。 */
 extern volatile bool vision_host_ff_active;

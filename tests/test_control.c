@@ -1355,6 +1355,57 @@ static void test_pitch_ownership(void)
 }
 
 /* 2026-12-11 检查 Yaw 视觉轨迹快照及重锁和丢目标时撤销前馈。 */
+/* 2026-12-25 验证 Pitch 速度环 10.5 Hz 陷波：10.5 Hz 衰减约 -12 dB、低频通带接近 1，关闭开关后直通。 */
+static void test_pitch_rate_notch(void)
+{
+    const float freqs[3] = { 1.5f, 10.5f, 10.5f };
+    for (unsigned index = 0U; index < 3U; ++index)
+    {
+        GimbalInfo gimbal = { 0 };
+        gimbal.pitch.status.mode = GIMBAL_PITCH_MANUAL;
+        gimbal_control_init(&gimbal);
+        gimbal.pitch.feedforward.folded_gravity_nm = 0.0f;
+        gimbal.pitch.manual.angle.param.kp = 0.0f;
+        gimbal.pitch.manual.angle.param.ki = 0.0f;
+        gimbal.pitch.manual.angle.param.kd = 0.0f;
+        gimbal.pitch.manual.rate.param.kp = 1.0f;
+        gimbal.pitch.manual.rate.param.ki = 0.0f;
+        gimbal.pitch.manual.rate.param.kd = 0.0f;
+        gimbal.pitch.manual.rate.param.limit_output = 20.0f;
+        if (index == 2U)
+        {
+            gimbal.pitch.rate_notch.enabled = false;
+        }
+        assert(gimbal.pitch.rate_notch.enabled == (index != 2U));
+
+        GimbalFeedback feedback = { .pitch_head_down_rad = PITCH_ENCODER_HEAD_DOWN_RAD };
+        const float omega = 2.0f * 3.14159265358979323846f * freqs[index] / 1000.0f;
+        float sum_sin = 0.0f;
+        float sum_cos = 0.0f;
+        for (unsigned n = 0U; n < 6000U; ++n)
+        {
+            /* 速度环 measure=-sin，使速度环比例输出为 +sin。 */
+            gimbal.pitch.measure.rate_rad_s = -sinf(omega * (float) n);
+            gimbal_output_update(&gimbal, &feedback);
+            const float torque = gimbal.pitch.output.torque_nm;
+            if (n >= 3000U)
+            {
+                sum_sin += torque * sinf(omega * (float) n);
+                sum_cos += torque * cosf(omega * (float) n);
+            }
+        }
+        const float gain = sqrtf(powf(2.0f * sum_sin / 3000.0f, 2.0f) + powf(2.0f * sum_cos / 3000.0f, 2.0f));
+        if (index == 0U || index == 2U)
+        {
+            assert(fabsf(gain - 1.0f) < 0.02f);
+        }
+        else
+        {
+            assert(fabsf(gain - 0.251f) < 0.02f);
+        }
+    }
+}
+
 static void test_yaw_reference_snapshot(void)
 {
     vision_control = (VisionControl){0};
@@ -1442,6 +1493,7 @@ int main(int argc, char **argv)
 {
     test_shoot_request_mapping();
     test_pitch_ownership();
+    test_pitch_rate_notch();
     test_shared_keyboard();
     test_remote_source_switch();
     test_vt13_remote_input();
@@ -1725,6 +1777,7 @@ int main(int argc, char **argv)
         const float encoder_period = 2.0f * PITCH_ENCODER_CENTER_RAD;
         GimbalInfo at_limit = { .pitch.status.mode = GIMBAL_PITCH_MANUAL, .pitch.target.angle_deg = outward * 60.0f };
         gimbal_control_init(&at_limit);
+        at_limit.pitch.rate_notch.enabled = false; /* 限位纯代数力矩测试关闭陷波，陷波由专项用例覆盖。 */
         at_limit.pitch.feedforward.folded_gravity_nm = 0.0f;
 
         at_limit.pitch.manual.angle.param.kp = 3.0f;

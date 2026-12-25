@@ -88,6 +88,15 @@ typedef struct
     PID_Info_TypeDef rate;
 } PitchPidLoops;
 
+/* 2026-12-25 Pitch 速度环二阶陷波器（10.5 Hz），enabled 可在 Watch 中开关做对比。 */
+typedef struct
+{
+    bool enabled;
+    float b0, b1, b2;
+    float a1, a2;
+    float x1, x2, y1, y2;
+} PitchRateNotch;
+
 /* 2026-12-11 Pitch 轴统一拥有目标、反馈、控制器、前馈参数和输出。 */
 typedef struct
 {
@@ -114,9 +123,10 @@ typedef struct
         float extended_gravity_sin_nm; /* 展开时的正弦补偿系数，N·m。 */
         float inertia_kg_m2;           /* 加速度前馈的等效惯量，kg·m²。 */
     } feedforward;
+    PitchRateNotch rate_notch; /* 速度环 PID 输出后的 10.5 Hz 陷波（不作用于重力前馈）。 */
     struct
     {
-        float feedback_nm;   /* 速度环反馈力矩，总限幅前，N·m。 */
+        float feedback_nm;   /* 陷波后的速度环反馈力矩，总限幅前，N·m。 */
         float gravity_ff_nm; /* 重力前馈，总限幅前，N·m。 */
         float accel_ff_nm;   /* 加速度前馈，总限幅前，N·m。 */
         float torque_nm;     /* 总限幅和编码器限位后的最终力矩，N·m。 */

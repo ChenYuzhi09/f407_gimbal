@@ -111,8 +111,13 @@ typedef struct
         bool friction_timing; /* 正在确认首次达速。 */
         uint32_t friction_ready_since_ms; /* 连续达速起点，ms。 */
         bool feeder_ready; /* 拨弹电机在线且解卡状态空闲。 */
-        uint16_t last_fire_ack_id; /* 最近处理的 v2 fire_req_id。 */
-        uint16_t shots_fired_count; /* 按拨弹输出轴累计 45° 确认的完成拨弹数。 */
+        uint16_t last_fire_ack_id; /* 最近处理的 v2 fire_req_id（含被拒绝的，仅表示已收到处理）。 */
+        uint16_t shots_fired_count; /* 按拨弹输出轴净正向累计 45° 确认的物理拨弹数。 */
+        uint16_t last_dispatched_fire_id; /* 最近实际下发拨弹电机的 v2 fire_req_id，供与 ACK 对比排查吞单。 */
+        uint16_t pending_fire_count; /* 当前挂起等待许可/扳机的 v2 fire_req_id 个数（有界队列）。 */
+        uint32_t dropped_fire_count; /* 挂起超时或队列满丢弃的 v2 fire_req_id 累计数（超时才计，手动取消不计）。 */
+        uint32_t incomplete_shot_count; /* 超过单发最长时间仍未完成一个弹位净角度的次数（机械卡滞证据）。 */
+        float active_shot_progress_deg; /* 当前执行中这一发的净正向输出轴角度进度，deg，供 Watch 观察。 */
     } status;
 } ShootControl;
 

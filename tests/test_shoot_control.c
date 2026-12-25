@@ -281,10 +281,11 @@ static void test_fire_id_dedup(void)
     assert(shoot_timing.complete_valid && shoot_timing.feeder_complete_ms == 6002U);
     assert(shoot_timing.trigger_to_complete_ms == 2U);
 
-    /* 同一 fire_req_id 一直重复也不延长保持窗，65ms 后回 IDLE；新 ID 才可再次拨弹。 */
+    /* 单槽到 45° 即停（6002ms 已完成），同一 fire_req_id 一直重复也不再次触发；新 ID 才可再次拨弹。 */
     test_cycle_feedback(6065U, 7000, 0);
     shoot_control_update(&request, 6065U);
-    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_HOLD);
+    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
+    assert(!shoot_control.status.trigger);
     test_cycle_feedback(6066U, 7000, 0);
     shoot_control_update(&request, 6066U);
     assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
@@ -306,24 +307,28 @@ static void test_fire_id_dedup(void)
     request.fire_req_id_valid = true;
     request.host_fire_request = true;
     request.fire_request = false;
+    request.operator_authorized = false; /* 扳机未按：授权为假。 */
     request.fire_req_id = 3U;
     test_cycle_feedback(7000U, 7000, -2700);
     shoot_control_update(&request, 7000U);
     assert(shoot_control.status.last_fire_ack_id == 3U);
     assert(!shoot_control.status.trigger);
     assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
+    assert(shoot_control.status.pending_fire_count == 1U);
     assert(shoot_timing.fire_cmd_valid && shoot_timing.fire_req_id == 3U);
     assert(shoot_timing.fire_cmd_ms == 7000U && !shoot_timing.trigger_valid);
     request.fire_request = true;
+    request.operator_authorized = true;
     test_cycle_feedback(7001U, 7000, -2700);
     shoot_control_update(&request, 7001U);
     assert(shoot_control.status.last_fire_ack_id == 3U);
     assert(shoot_control.status.trigger);
+    assert(shoot_control.status.last_dispatched_fire_id == 3U && shoot_control.status.pending_fire_count == 0U);
     assert(shoot_control.status.feeder_state == SHOOT_FEEDER_RUN);
     assert(shoot_timing.trigger_valid && shoot_timing.trigger_ms == 7001U);
     assert(shoot_timing.fire_to_trigger_ms == 1U);
 
-    /* 2026-12-19 fire_req_id uint16 回绕：0xFFFF -> 0x0000 视为新 ID，旧 ID 重复仍被去重。 */
+    /* 2026-12-19 fire_req_id uint16 回绕：0xFFFF -> 0x0000 视为新 ID 并 ACK；两连发依次转出两槽，旧 ID 重复仍被去重。 */
     request = test_cycle_init(true);
     request.fire_req_id_valid = true;
     request.host_fire_request = true;
@@ -331,14 +336,183 @@ static void test_fire_id_dedup(void)
     test_cycle_feedback(8000U, 7000, -2700);
     shoot_control_update(&request, 8000U);
     assert(shoot_control.status.trigger && shoot_control.status.last_fire_ack_id == 0xFFFFU);
+    const uint16_t wrap_shots0 = shoot_control.status.shots_fired_count;
     request.fire_req_id = 0U;
     test_cycle_feedback(8001U, 7000, -2700);
     shoot_control_update(&request, 8001U);
-    assert(shoot_control.status.trigger && shoot_control.status.last_fire_ack_id == 0U);
+    assert(shoot_control.status.last_fire_ack_id == 0U && shoot_control.status.pending_fire_count == 1U);
+    assert(shoot_control.status.last_dispatched_fire_id == 0xFFFFU); /* 第 2 发排队等第 1 槽转完。 */
     request.fire_req_id = 0xFFFFU;
     test_cycle_feedback(8002U, 7000, -2700);
     shoot_control_update(&request, 8002U);
+    assert(!shoot_control.status.trigger && shoot_control.status.pending_fire_count == 1U); /* 旧 ID 不入队。 */
+
+    /* 第 1 槽推进到 45° 时无缝衔接 ID=0 开始第 2 槽，两槽全部完成累计 +2 发。 */
+    bool saw_second_dispatch = false;
+    for (unsigned step = 1U; step <= 8U; ++step)
+    {
+        test_cycle_feedback(8002U + step * 10U, 7000, -2700);
+        Shoot_Feeder_Motor.Data.Angle = -11.25f * (float) step;
+        shoot_control_update(&request, 8002U + step * 10U);
+        if (shoot_control.status.last_dispatched_fire_id == 0U && shoot_control.status.trigger)
+        {
+            saw_second_dispatch = true;
+        }
+    }
+    assert(saw_second_dispatch);
+    assert(shoot_control.status.shots_fired_count == wrap_shots0 + 2U);
+    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE && shoot_control.status.pending_fire_count == 0U);
+}
+
+/* 2026-12-25 v2 10 ms 脉冲遇到短暂许可中断时进入挂起队列，许可恢复后执行一次且只执行一次。 */
+static void test_v2_pending_pulse_bridge(void)
+{
+    ShootRequest request = test_cycle_init(true);
+    request.fire_req_id_valid = true;
+    request.fire_req_id = 10U;
+    request.host_fire_request = true;
+    request.fire_request = false; /* 主机脉冲在 10 ms 后回落，验证不依赖 fire 持续为高。 */
+    request.run_permit = false;
+
+    for (uint32_t now = 10000U; now <= 10020U; now += 10U)
+    {
+        test_cycle_feedback(now, 7000, 0);
+        shoot_control_update(&request, now);
+        assert(shoot_control.status.last_fire_ack_id == 10U);
+        assert(!shoot_control.status.trigger);
+        assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
+        assert(shoot_control.status.pending_fire_count == 1U); /* 重复帧不会重复入队。 */
+    }
+    /* 第 30 ms 许可恢复，fire 脉冲早已结束（fire_request=false），但挂起的 ID 仍执行一次。 */
+    request.run_permit = true;
+    test_cycle_feedback(10030U, 7000, 0);
+    shoot_control_update(&request, 10030U);
+    assert(shoot_control.status.trigger);
+    assert(shoot_control.status.last_dispatched_fire_id == 10U && shoot_control.status.pending_fire_count == 0U);
+
+    /* 去重窗口内继续重复 ID=10，绝不二次触发。 */
+    request.fire_request = true;
+    test_cycle_feedback(10031U, 7000, 0);
+    shoot_control_update(&request, 10031U);
     assert(!shoot_control.status.trigger);
+
+    /* 净推进 45° 完成单发并精确计 1 发，之后立即停转不空转超调。 */
+    uint16_t before_shots = shoot_control.status.shots_fired_count;
+    for (unsigned step = 1U; step <= 4U; ++step)
+    {
+        test_cycle_feedback(10030U + step * 10U, 7000, -2700);
+        Shoot_Feeder_Motor.Data.Angle = -11.25f * (float) step; /* 正向 = 原角 × direction(-1)。 */
+        shoot_control_update(&request, 10030U + step * 10U);
+    }
+    assert(shoot_control.status.shots_fired_count == before_shots + 1U);
+    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
+    assert(shoot_control.target.feeder_rpm == 0.0f);
+}
+
+/* 2026-12-25 验证净角度计数扣除反转回退、保留跨停顿时零头，以及卡滞超时不空计数也不死磕同 ID。 */
+static void test_v2_net_angle_and_timeout(void)
+{
+    ShootRequest request = test_cycle_init(true);
+    request.fire_req_id_valid = true;
+    request.host_fire_request = true;
+    request.fire_request = true;
+    request.fire_req_id = 20U;
+    test_cycle_feedback(20000U, 7000, -2700);
+    shoot_control_update(&request, 20000U);
+    assert(shoot_control.status.trigger && shoot_control.status.last_dispatched_fire_id == 20U);
+
+    /* 正向 20°（raw Angle=-20）后反向滑回 15°（raw Angle=-5），净进度应回到 +5°，不能计发。 */
+    uint16_t shots0 = shoot_control.status.shots_fired_count;
+    test_cycle_feedback(20010U, 7000, -2700);
+    Shoot_Feeder_Motor.Data.Angle = -20.0f;
+    shoot_control_update(&request, 20010U);
+    test_cycle_feedback(20020U, 7000, -2700);
+    Shoot_Feeder_Motor.Data.Angle = -5.0f;
+    shoot_control_update(&request, 20020U);
+    assert(fabsf(shoot_control.status.active_shot_progress_deg - 5.0f) < 0.01f);
+    assert(shoot_control.status.shots_fired_count == shots0);
+
+    /* 再正向推进 40°，净总进度达到 45°：只计 1 发并停机。 */
+    test_cycle_feedback(20030U, 7000, -2700);
+    Shoot_Feeder_Motor.Data.Angle = -45.0f;
+    shoot_control_update(&request, 20030U);
+    assert(shoot_control.status.shots_fired_count == shots0 + 1U);
+    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
+
+    /* 卡滞测试：ID=21 完全无角度进展且无电流堵转（jam 不触发），65 ms 后报未完成并停止，不重复硬磨。 */
+    request.fire_req_id = 21U;
+    test_cycle_feedback(20100U, 7000, 0);
+    shoot_control_update(&request, 20100U);
+    assert(shoot_control.status.trigger && shoot_control.status.last_dispatched_fire_id == 21U);
+    uint32_t incomplete0 = shoot_control.status.incomplete_shot_count;
+    for (uint32_t now = 20101U; now <= 20164U; ++now)
+    {
+        test_cycle_feedback(now, 7000, 0);
+        shoot_control_update(&request, now);
+        assert(shoot_control.status.feeder_state != SHOOT_FEEDER_IDLE); /* 仍在有效拨弹窗内尝试。 */
+    }
+    test_cycle_feedback(20165U, 7000, 0);
+    shoot_control_update(&request, 20165U);
+    assert(shoot_control.status.incomplete_shot_count == incomplete0 + 1U);
+    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE && shoot_control.status.shots_fired_count == shots0 + 1U);
+    request.fire_req_id = 21U;
+    test_cycle_feedback(20180U, 7000, 0);
+    shoot_control_update(&request, 20180U);
+    assert(!shoot_control.status.trigger && shoot_control.status.last_dispatched_fire_id == 21U);
+
+    /* 超时未获授权的请求到期作废：过期后操作手补按扳机也不能把旧请求补发出来。 */
+    uint32_t dropped0 = shoot_control.status.dropped_fire_count;
+    request.operator_authorized = false;
+    request.fire_req_id = 22U;
+    request.host_fire_request = true;
+    test_cycle_feedback(20200U, 7000, 0);
+    shoot_control_update(&request, 20200U);
+    assert(shoot_control.status.pending_fire_count == 1U);
+    request.host_fire_request = false;
+    request.fire_request = false;
+    test_cycle_feedback(20300U, 7000, 0);
+    shoot_control_update(&request, 20300U);
+    assert(shoot_control.status.pending_fire_count == 0U && shoot_control.status.dropped_fire_count == dropped0 + 1U);
+    request.operator_authorized = true;
+    request.fire_request = true;
+    test_cycle_feedback(20301U, 7000, 0);
+    shoot_control_update(&request, 20301U);
+    assert(!shoot_control.status.trigger && shoot_control.status.last_dispatched_fire_id == 21U);
+}
+
+/* 2026-12-25 验证 v2 单发进入解卡后，1 ms 触发脉冲结束与 65 ms 单发窗都不会中途撤销解卡；松扳机立即取消。 */
+static void test_v2_jam_recovery_not_aborted(void)
+{
+    ShootRequest request = test_cycle_init(true);
+    request.fire_req_id_valid = true;
+    request.host_fire_request = true;
+    request.fire_request = true;
+    request.fire_req_id = 30U;
+    test_cycle_feedback(30000U, 7000, -2700);
+    shoot_control_update(&request, 30000U);
+    assert(shoot_control.status.trigger);
+
+    /* 主机 fire 脉冲结束；模拟处于持续解卡反转阶段 90 ms（超过 65 ms 单发窗）。 */
+    request.fire_request = false;
+    request.host_fire_request = false;
+    uint32_t incomplete0 = shoot_control.status.incomplete_shot_count;
+    for (uint32_t now = 30001U; now <= 30090U; ++now)
+    {
+        shoot_feeder_jam.status.state = FEEDER_JAM_REVERSING;
+        shoot_feeder_jam.status.state_since_ms = now; /* 保持在 REVERSING 不退弹角度超时。 */
+        test_cycle_feedback(now, 7000, -3000);
+        shoot_control_update(&request, now);
+        assert(shoot_control.status.feeder_state != SHOOT_FEEDER_IDLE);
+        assert(shoot_control.target.feeder_rpm < 0.0f); /* 反转退弹目标保持。 */
+    }
+    assert(shoot_control.status.incomplete_shot_count == incomplete0);
+
+    /* 操作手松开扳机（授权撤销）：立即停转取消解卡与所有挂起。 */
+    request.operator_authorized = false;
+    test_cycle_feedback(30091U, 7000, -3000);
+    shoot_control_update(&request, 30091U);
+    assert(shoot_control.status.feeder_state == SHOOT_FEEDER_IDLE);
+    assert(shoot_control.target.feeder_rpm == 0.0f && shoot_control.status.pending_fire_count == 0U);
 }
 
 int main(void)
@@ -635,6 +809,9 @@ int main(void)
     test_feeder_hold_cancel();
     test_feeder_hold_wrap_and_jam();
     test_fire_id_dedup();
+    test_v2_pending_pulse_bridge();
+    test_v2_net_angle_and_timeout();
+    test_v2_jam_recovery_not_aborted();
     puts("shoot_control: observation, hold, permit, source, wrap, jam and fire-id passed");
     return 0;
 }

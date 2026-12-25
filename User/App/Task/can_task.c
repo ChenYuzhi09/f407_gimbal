@@ -52,18 +52,22 @@ void can_task(void *argument)
     {
         ControlOutput output;
         control_get_output(&output);
-        /* 2026-12-25 保持折叠帧与 0x310 先拿邮箱（同拍互斥只占 1 个额外邮箱）；
-         * 若让 0x313 插队会把 3 个邮箱占满，导致折叠和下发遥控帧大量入队失败。 */
         can_send_pitch_output(&output); /* CAN1 0x002，Pitch 电机使能或力矩。 */
-        can_send_yaw_input(&output);    /* CAN1 0x311，发给下板的 Yaw 目标和反馈。 */
-        can_send_shoot();               /* CAN2 0x200，发射电机电流。 */
         const uint32_t now = HAL_GetTick();
-        if ((uint32_t) (now - last_chassis_tx_ms) >= CHASSIS_TX_PERIOD_MS)
+        const bool remote_due = (uint32_t) (now - last_chassis_tx_ms) >= CHASSIS_TX_PERIOD_MS;
+        if (remote_due)
         {
-            can_send_remote_input(&output.remote_input); /* CAN1 0x310，发给下板的遥控快照。 */
-            last_chassis_tx_ms = now;
+            /* 0x310 超时会关闭下板 Yaw。到期先占邮箱，入队失败则下一拍用最新快照重试。 */
+            const uint32_t queued_before = can_diagnostics[0].tx_queued;
+            can_send_remote_input(&output.remote_input);
+            if (can_diagnostics[0].tx_queued != queued_before)
+            {
+                last_chassis_tx_ms = now;
+            }
         }
-        else if ((uint32_t) (now - last_fold_tx_ms) >= FOLD_TX_PERIOD_MS)
+        can_send_yaw_input(&output); /* CAN1 0x311，发给下板的 Yaw 目标和反馈。 */
+        can_send_shoot();            /* CAN2 0x200，发射电机电流。 */
+        if (!remote_due && (uint32_t) (now - last_fold_tx_ms) >= FOLD_TX_PERIOD_MS)
         {
             if (can_send_fold_output(&output.fold)) /* CAN1 0x003 折叠轴命令，0x7FF 查询反馈。 */
             {

@@ -26,6 +26,7 @@ static unsigned fold_queries, fold_enables, fold_positions, fold_zero_torques, f
 static unsigned fold_brake_torques;
 volatile CanDiagnostics can_diagnostics[2];
 static bool fold_tx_fail;
+static bool drop_first_remote;
 static jmp_buf done;
 static uint8_t expected_yaw_data[8];
 static uint8_t yaw_relock_request;
@@ -100,6 +101,12 @@ void USER_CAN_TxMessage(CAN_TxFrame_TypeDef *frame)
         assert(frame->hcan == &hcan1 && frame->header.StdId == 0x310U);
         assert(frame->header.IDE == CAN_ID_STD && frame->header.RTR == CAN_RTR_DATA && frame->header.DLC == 8U);
         assert(frame->Data[6] == (cycle < 6U ? 0xAF : 0xBF));
+        assert(yaw_frames == cycle); /* 0x310 在当拍 0x311 之前入队。 */
+        if (drop_first_remote && cycle == 0U) {
+            ++can_diagnostics[0].tx_failed;
+            return;
+        }
+        ++can_diagnostics[0].tx_queued;
         command_times[commands++] = now;
     }
 }
@@ -176,7 +183,7 @@ static void run(uint32_t initial_ms)
     assert(pitch_frames == 12U && commands == 3U && yaw_frames == 12U && shoot_frames == 12U);
     assert(fold_queries == 1U);
     for (unsigned i = 0; i < 3U; ++i)
-        assert(command_times[i] == (uint32_t)(start + 5U*i));
+        assert(command_times[i] == (uint32_t)(start + (drop_first_remote ? 1U : 0U) + 5U*i));
 }
 
 /* 2026-11-20 检查 Pitch 在展开请求后从失能切换到力矩帧。 */
@@ -378,6 +385,8 @@ int main(void)
     test_packet();
     run(0);
     run(UINT32_MAX - 605U);
+    drop_first_remote = true;
+    run(0);
     test_pitch();
     test_pitch_feedback_timeout();
     test_fold();
